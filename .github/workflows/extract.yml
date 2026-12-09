@@ -21,7 +21,7 @@ jobs:
 
       - name: Extract ZIP
         run: |
-          unzip -o PACS-Day-End-Cloud-Build.zip
+          unzip -o PACS-Day-End-Cloud-Build.zip -x ".github/workflows/*"
           rm PACS-Day-End-Cloud-Build.zip
 
       - name: Commit extracted files
@@ -29,6 +29,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "Extract project source"
+          git commit -m "Extract PACS project source"
           git pull --rebase origin main
           git push origin main
