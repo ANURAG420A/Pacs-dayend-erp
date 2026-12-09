@@ -1,0 +1,102 @@
+{
+  "entities": {
+    "Subscription": {
+      "title": "Subscription",
+      "description": "Fail-closed ERP username allowlist entry containing only non-PII authorization status.",
+      "type": "object",
+      "properties": {
+        "username": {
+          "type": "string",
+          "description": "ERP login username for the PACS operator",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9._@-]+$"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the username is currently allowed to log in"
+        },
+        "expiresAt": {
+          "type": "string",
+          "description": "Optional expiry date in YYYY-MM-DD format, or empty string for no expiry",
+          "maxLength": 10,
+          "pattern": "^(|\\d{4}-\\d{2}-\\d{2})$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp"
+        }
+      },
+      "required": ["username", "active", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "SubscriptionDetail": {
+      "title": "SubscriptionDetail",
+      "description": "Admin-only PACS society metadata and operator notes isolated from public lookup.",
+      "type": "object",
+      "properties": {
+        "pacsName": {
+          "type": "string",
+          "description": "PACS society or branch name",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "notes": {
+          "type": "string",
+          "description": "Admin subscription notes",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "UID of the admin who created this entry",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp"
+        }
+      },
+      "required": ["pacsName", "notes", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Secondary verified administrator record.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Administrator role"
+        }
+      },
+      "required": ["role"]
+    }
+  },
+  "firestore": {
+    "/subscriptions/{usernameKey}": {
+      "schema": { "$ref": "#/entities/Subscription" },
+      "description": "Normalized lowercase ERP username allowlist status documents"
+    },
+    "/subscriptionDetails/{usernameKey}": {
+      "schema": { "$ref": "#/entities/SubscriptionDetail" },
+      "description": "Admin-only PACS metadata and notes split from public username lookups"
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Admin role lookup records"
+    }
+  }
+}

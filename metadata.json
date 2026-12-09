@@ -1,0 +1,6 @@
+{
+  "name": "PACS Day End",
+  "description": "MP Unite ERP PACS Day End operations console with cash reconciliation, pending voucher validation, and working-date verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

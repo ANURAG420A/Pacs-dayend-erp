@@ -1,0 +1,41 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "types": [
+      "node"
+    ],
+    "typeRoots": [
+      "./node_modules/@types",
+      "../node_modules/@types"
+    ],
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "outDir": ".test-dist",
+    "rootDir": ".",
+    "paths": {
+      "@/*": [
+        "./*"
+      ]
+    },
+    "resolveJsonModule": true
+  },
+  "include": [
+    "__tests__/**/*.ts",
+    "src/utils/currency.ts",
+    "src/utils/date.ts",
+    "src/utils/schedulerHelpers.ts",
+    "src/utils/subscription.ts",
+    "src/utils/validation.ts",
+    "src/firebaseConfig.ts",
+    "src/erp/constants.ts",
+    "src/erp/dayEndScripts.ts",
+    "src/erp/dayEndSelectors.ts",
+    "src/erp/dayEndService.ts",
+    "src/erp/fixtures.ts",
+    "src/erp/injectedJs.ts",
+    "src/erp/replies.ts",
+    "src/erp/types.ts"
+  ]
+}

@@ -1,0 +1,117 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUsernameId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 64 && id.matches('^[a-z0-9._@\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'abnhzh@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidSubscription(data) {
+      return data.keys().hasAll(['username', 'active', 'expiresAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['username', 'active', 'expiresAt', 'createdAt', 'updatedAt']) &&
+        data.username is string &&
+        data.username.size() >= 2 &&
+        data.username.size() <= 64 &&
+        data.username.matches('^[a-zA-Z0-9._@\\-]+$') &&
+        data.active is bool &&
+        data.expiresAt is string &&
+        data.expiresAt.size() <= 10 &&
+        data.expiresAt.matches('^(|\\d{4}-\\d{2}-\\d{2})$') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubscriptionDetail(data) {
+      return data.keys().hasAll(['pacsName', 'notes', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['pacsName', 'notes', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.pacsName is string &&
+        data.pacsName.size() <= 120 &&
+        data.notes is string &&
+        data.notes.size() <= 300 &&
+        data.createdByUid is string &&
+        data.createdByUid.size() >= 1 &&
+        data.createdByUid.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /subscriptions/{usernameKey} {
+      allow get: if isValidUsernameId(usernameKey);
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+        isValidUsernameId(usernameKey) &&
+        isValidSubscription(incoming()) &&
+        incoming().username.lower() == usernameKey &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidUsernameId(usernameKey) &&
+        isValidSubscription(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['username', 'active', 'expiresAt', 'updatedAt']) &&
+        incoming().username.lower() == usernameKey &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin() && isValidUsernameId(usernameKey);
+    }
+
+    match /subscriptionDetails/{usernameKey} {
+      allow get: if isAdmin() && isValidUsernameId(usernameKey);
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+        isValidUsernameId(usernameKey) &&
+        isValidSubscriptionDetail(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidUsernameId(usernameKey) &&
+        isValidSubscriptionDetail(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['pacsName', 'notes', 'updatedAt']) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin() && isValidUsernameId(usernameKey);
+    }
+
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+  }
+}
