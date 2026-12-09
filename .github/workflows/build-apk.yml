@@ -30,11 +30,20 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Verify Android SDK
+      - name: Configure Android SDK
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
-          sdkmanager --version
-          yes | sdkmanager --licenses || true
+          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | head -n 1)
+
+          if [ -n "$SDKMANAGER" ]; then
+            echo "Found SDK Manager: $SDKMANAGER"
+            echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+            yes | "$SDKMANAGER" --licenses || true
+          else
+            echo "Using preinstalled Android SDK"
+          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
