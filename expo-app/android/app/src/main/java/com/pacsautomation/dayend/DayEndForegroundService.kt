@@ -9,8 +9,14 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.RingtoneManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -19,10 +25,21 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -39,15 +56,118 @@ class DayEndForegroundService : Service() {
   companion object {
     const val EXTRA_MODE = "mode"
     private const val LOG_TAG = "PacsDayEndService"
-    private const val CHANNEL_BG = "pacs_scheduler_bg"
-    private const val CHANNEL_STATUS = "pacs_dayend_status"
-    private const val CHANNEL_URGENT = "pacs_dayend_urgent"
+
+    const val CHANNEL_PROGRESS = "pacs_dayend_progress"
+    const val CHANNEL_REMINDERS = "pacs_dayend_reminders"
+    const val CHANNEL_SUCCESS = "pacs_dayend_success"
+    const val CHANNEL_FAILED = "pacs_dayend_failed"
+    const val CHANNEL_ATTENTION = "pacs_dayend_attention"
+
     private const val NOTIF_ID_BG = 7001
     private const val NOTIF_ID_STATUS = 7002
     private const val NOTIF_ID_URGENT = 7003
+    private const val NOTIF_ID_ATTENTION = 7004
     private const val HOMEPAGE_URL = "https://mp.uniteerp.in/"
     private const val OVERALL_TIMEOUT_MS = 900_000L
     private const val MAX_LOGIN_ATTEMPTS = 2
+    private const val CAPTCHA_READY_WAIT_MS = 12_000L
+    private const val CAPTCHA_HIDDEN_WAIT_MS = 6_000L
+
+    fun ensureNotificationChannels(context: Context) {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+      val progressChannel = NotificationChannel(
+        CHANNEL_PROGRESS,
+        "Auto Day End Progress",
+        NotificationManager.IMPORTANCE_LOW
+      ).apply {
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        setShowBadge(false)
+      }
+
+      val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      val notifUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      val alarmAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ALARM)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
+
+      val reminderChannel = NotificationChannel(
+        CHANNEL_REMINDERS,
+        "Day End Reminders",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        enableVibration(true)
+        vibrationPattern = longArrayOf(0, 700, 300, 700, 300, 900)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        setSound(alarmUri, alarmAttrs)
+      }
+
+      val successChannel = NotificationChannel(
+        CHANNEL_SUCCESS,
+        "Day End Successful",
+        NotificationManager.IMPORTANCE_DEFAULT
+      ).apply {
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+      }
+
+      val failedChannel = NotificationChannel(
+        CHANNEL_FAILED,
+        "Day End Failed",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        enableVibration(true)
+        vibrationPattern = longArrayOf(0, 500, 250, 500)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        setSound(alarmUri, alarmAttrs)
+      }
+
+      val attentionChannel = NotificationChannel(
+        CHANNEL_ATTENTION,
+        "Login or CAPTCHA Required",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        enableVibration(true)
+        vibrationPattern = longArrayOf(0, 450, 250, 450)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        setSound(notifUri, AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build())
+      }
+
+      nm.createNotificationChannel(progressChannel)
+      nm.createNotificationChannel(reminderChannel)
+      nm.createNotificationChannel(successChannel)
+      nm.createNotificationChannel(failedChannel)
+      nm.createNotificationChannel(attentionChannel)
+    }
+
+    fun postStaticAttentionNotification(context: Context, title: String, body: String, targetRoute: String) {
+      ensureNotificationChannels(context)
+      val openIntent = (context.packageManager.getLaunchIntentForPackage(context.packageName) ?: Intent()).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        putExtra("target_route", targetRoute)
+        putExtra("alert_urgent", true)
+      }
+      val pi = PendingIntent.getActivity(
+        context,
+        7205,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+      val notif = NotificationCompat.Builder(context, CHANNEL_ATTENTION)
+        .setSmallIcon(context.applicationInfo.icon)
+        .setContentTitle(title)
+        .setContentText(body)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setAutoCancel(true)
+        .setContentIntent(pi)
+        .build()
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      nm.notify(NOTIF_ID_ATTENTION, notif)
+    }
   }
 
   private enum class Phase {
@@ -68,6 +188,7 @@ class DayEndForegroundService : Service() {
   private val ioExecutor = Executors.newSingleThreadExecutor()
   private var wakeLock: PowerManager.WakeLock? = null
   private var webView: WebView? = null
+  private var overlayView: View? = null
   private var phase = Phase.DONE
   private var mode = "daily_check"
   private var username = ""
@@ -75,6 +196,8 @@ class DayEndForegroundService : Service() {
   private var originalWorkingDate = ""
   private var startedAtMs = 0L
   private var phaseEnteredMs = 0L
+  private var captchaWaitStartedMs = 0L
+  private var networkWaitStartedMs = 0L
   private var reloadStartedAtMs = 0L
   private var lastMonitorPollMs = 0L
   private var evalInFlight = false
@@ -92,16 +215,25 @@ class DayEndForegroundService : Service() {
   private var verificationAttempts = 0
   private var verifyingAfterExecution = false
   private var finished = false
+  private var webLoadError: String? = null
   private val stepLogs = ArrayList<String>()
 
   private fun logStep(msg: String) {
-    val elapsedSec = if (startedAtMs > 0L) (System.currentTimeMillis() - startedAtMs) / 1000L else 0L
-    val line = "[" + java.time.Instant.now().toString() + "] [${elapsedSec}s] $msg"
+    val sdf = SimpleDateFormat("HH:mm:ss", Locale.US)
+    val ts = sdf.format(Date())
+    val line = "[$ts] $msg"
     Log.i(LOG_TAG, line)
-    if (stepLogs.size >= 80) {
+    if (stepLogs.size >= 100) {
       stepLogs.removeAt(0)
     }
     stepLogs.add(line)
+  }
+
+  private fun updateProgressNotification(statusText: String) {
+    try {
+      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      nm.notify(NOTIF_ID_BG, buildBgNotification(mode, statusText))
+    } catch (_: Exception) {}
   }
 
   private fun transitionTo(next: Phase, reason: String) {
@@ -119,8 +251,20 @@ class DayEndForegroundService : Service() {
       Phase.DONE -> "IDLE"
     }
     if (ownsExecution) DayEndAlarmScheduler.recordExecutionPhase(this, "native", state)
-    logStep(state + ": " + reason)
-    logStep("${next.name}: $reason")
+    DayEndAlarmScheduler.updateServiceStatus(this, state)
+    logStep(reason)
+
+    val stageLabel = when (next) {
+      Phase.WAIT_LOGIN_OR_DASH -> "Checking ERP session..."
+      Phase.WAIT_LOGIN_USER_SETTLE, Phase.WAIT_LOGIN_PASS_SETTLE, Phase.WAIT_DASHBOARD -> "Logging into ERP..."
+      Phase.WAIT_FAS_MENU -> "Opening FAS module..."
+      Phase.WAIT_DAYEND_READY -> "Checking pending vouchers..."
+      Phase.WAIT_CONFIRM -> "Auto Day End started."
+      Phase.PROCESS_STARTED, Phase.MONITOR_PROGRESS -> "Day End processing..."
+      Phase.WAIT_VERIFY_AFTER_DAYEND -> "Verifying completion..."
+      Phase.DONE -> "Completed."
+    }
+    updateProgressNotification(stageLabel)
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
@@ -129,9 +273,9 @@ class DayEndForegroundService : Service() {
     if (phase != Phase.DONE && !finished) return START_NOT_STICKY
     mode = intent?.getStringExtra(EXTRA_MODE) ?: "daily_check"
     if (mode == "auto_dayend" && DayEndAlarmScheduler.getConfig(this)?.optBoolean("autoEnabled") != true) mode = "daily_check"
-    createNotificationChannels()
+    ensureNotificationChannels(this)
 
-    val bgNotif = buildBgNotification(mode)
+    val bgNotif = buildBgNotification(mode, "Checking ERP session...")
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       startForeground(NOTIF_ID_BG, bgNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
     } else {
@@ -146,6 +290,8 @@ class DayEndForegroundService : Service() {
 
     startedAtMs = System.currentTimeMillis()
     phaseEnteredMs = startedAtMs
+    captchaWaitStartedMs = 0L
+    networkWaitStartedMs = 0L
     lastMonitorPollMs = 0L
     finished = false
     loginAttempts = 0
@@ -160,47 +306,106 @@ class DayEndForegroundService : Service() {
     testStarted = false
     lastResponseSequence = -1
     verificationAttempts = 0
+    webLoadError = null
     stepLogs.clear()
     phase = Phase.WAIT_LOGIN_OR_DASH
-    logStep("Service started in mode=$mode")
+    DayEndAlarmScheduler.updateServiceStatus(this, "running")
+
+    val modeLabel = when (mode) {
+      "auto_dayend" -> "Auto Day End service started."
+      "daily_check" -> "Daily Check service started."
+      "test_dayend" -> "Read-only Day End readiness test started."
+      "diag_service" -> "Background service diagnostic started."
+      "diag_session" -> "ERP session diagnostic started."
+      "diag_captcha" -> "CAPTCHA loading diagnostic started."
+      "retry_connection" -> "Reconnecting to ERP..."
+      else -> "Background service started ($mode)."
+    }
+    logStep(modeLabel)
+
+    if (mode == "diag_service") {
+      val cmOk = isNetworkAvailable()
+      logStep("CookieManager initialized; networkAvailable=$cmOk; overlayGranted=${Settings.canDrawOverlays(this)}")
+      finishQuiet(
+        outcome = "diag_ok",
+        workingDate = null,
+        title = "Background Service Healthy",
+        body = if (cmOk) "Foreground service, alarms, notifications, and network are ready." else "Foreground service is healthy, but device is currently offline."
+      )
+      return START_NOT_STICKY
+    }
 
     val creds = DayEndCrypto.getCredentials(this)
     if (creds == null) {
-      logStep("Missing encrypted credentials")
-      finishWithAlert(
-        outcome = "no_credentials",
+      if (mode == "diag_session" || mode == "diag_captcha") {
+        username = ""
+        password = ""
+        startHeadlessWebView()
+        return START_NOT_STICKY
+      }
+      logStep("Missing encrypted credentials.")
+      finishAttentionAlert(
+        outcome = "login_required",
         workingDate = null,
-        kind = "failed",
-        title = "Saved Password Required",
-        body = "Auto login cannot run because ERP username/password are not saved in Settings."
+        kind = "login",
+        title = "ERP Login Required",
+        body = "ERP login required. Tap to sign in and save credentials.",
+        targetRoute = "/login"
       )
       return START_NOT_STICKY
     }
 
     username = creds.first
     password = creds.second
-    logStep("Loaded encrypted credentials for $username; checking Firebase subscription")
+    logStep("Loaded encrypted credentials; checking subscription.")
 
+    if (!isNetworkAvailable()) {
+      logStep("Network offline at service start.")
+      if (mode == "auto_dayend" || mode == "daily_check" || mode == "retry_connection") {
+        DayEndAlarmScheduler.enqueueWorkManagerRetry(this, mode, requireNetwork = true)
+      }
+      finishNetworkError("Unable to reach ERP server. Will retry when network returns.")
+      return START_NOT_STICKY
+    }
+
+    updateProgressNotification("Connecting to ERP...")
     ioExecutor.execute {
       val allowed = checkSubscriptionFailClosed(username)
       mainHandler.post {
         if (!allowed) {
-          logStep("Subscription check denied (fail-closed) for $username")
+          logStep("Subscription verification failed.")
+          DayEndAlarmScheduler.updateSessionDiagnostics(this, "subscription_expired", null, "Subscription inactive")
           finishWithAlert(
             outcome = "subscription_inactive",
             workingDate = null,
             kind = "failed",
             title = "Subscription Inactive",
-            body = "Username $username is not active in your subscription allowlist."
+            body = "Subscription is inactive or expired. Please contact administrator."
           )
         } else {
-          logStep("Firebase subscription active and unexpired for $username")
+          logStep("Subscription verified.")
           startHeadlessWebView()
         }
       }
     }
 
     return START_NOT_STICKY
+  }
+
+  private fun isNetworkAvailable(): Boolean {
+    return try {
+      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+      } else {
+        @Suppress("DEPRECATION")
+        cm.activeNetworkInfo?.isConnected == true
+      }
+    } catch (_: Exception) {
+      true
+    }
   }
 
   private fun todayIstIso(): String {
@@ -255,21 +460,54 @@ class DayEndForegroundService : Service() {
     webView = wv
     wv.settings.javaScriptEnabled = true
     wv.settings.domStorageEnabled = true
-    wv.settings.userAgentString = wv.settings.userAgentString + " PacsDayEndScheduler/1.0"
+    wv.settings.databaseEnabled = true
+    // Keep exact same User-Agent as foreground React Native WebView so cookies & session align.
     val cm = CookieManager.getInstance()
     cm.setAcceptCookie(true)
     cm.setAcceptThirdPartyCookies(wv, true)
 
     wv.webViewClient = object : WebViewClient() {
+      override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+        val url = request?.url?.toString() ?: return false
+        val allowed = url.startsWith("https://mp.uniteerp.in") ||
+          url.startsWith("about:") || url.startsWith("data:") || url.startsWith("blob:")
+        if (!allowed) {
+          logStep("Blocked untrusted redirect origin.")
+          return true
+        }
+        return false
+      }
+
       override fun onPageFinished(view: WebView?, url: String?) {
         super.onPageFinished(view, url)
+        try {
+          CookieManager.getInstance().flush()
+        } catch (_: Exception) {}
         if (!url.isNullOrEmpty()) {
           logStep("ERP page loaded: " + url.substringBefore("?").take(110))
         }
       }
+
+      override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+        super.onReceivedError(view, request, error)
+        if (request?.isForMainFrame == true) {
+          val desc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) error?.description?.toString() ?: "network_error" else "network_error"
+          webLoadError = desc
+          logStep("WebView network error: $desc")
+        }
+      }
+
+      override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+        super.onReceivedHttpError(view, request, errorResponse)
+        val status = errorResponse?.statusCode ?: 0
+        if (request?.isForMainFrame == true && status >= 500) {
+          webLoadError = "HTTP $status"
+          logStep("ERP server returned HTTP $status")
+        }
+      }
     }
 
-    transitionTo(Phase.WAIT_LOGIN_OR_DASH, "Opening homepage $HOMEPAGE_URL")
+    transitionTo(Phase.WAIT_LOGIN_OR_DASH, "Checking ERP session...")
     wv.loadUrl(HOMEPAGE_URL)
     scheduleTick()
   }
@@ -280,11 +518,11 @@ class DayEndForegroundService : Service() {
       logStep("Restart aborted; max login attempts ($MAX_LOGIN_ATTEMPTS) reached: $reason")
       val outOutcome = if (executeClicked) "uncertain" else "failed"
       val outKind = if (executeClicked) "uncertain" else "failed"
-      val outTitle = if (executeClicked) "Verification Interrupted" else "Maximum Login Attempts Reached"
+      val outTitle = if (executeClicked) "Verification Interrupted" else "ERP Login Failed"
       val outBody = if (executeClicked) {
-        "Day End was triggered, then session expired and could not re-authenticate within $MAX_LOGIN_ATTEMPTS attempts. Verify ERP before retrying."
+        "Day End was started, then session verification was interrupted. Please verify ERP status."
       } else {
-        "Stopped after $MAX_LOGIN_ATTEMPTS login attempts ($reason)."
+        "Unable to log in after $MAX_LOGIN_ATTEMPTS attempts. Please sign in manually."
       }
       finishWithAlert(
         outcome = outOutcome,
@@ -295,6 +533,8 @@ class DayEndForegroundService : Service() {
       )
       return
     }
+    captchaWaitStartedMs = 0L
+    webLoadError = null
     transitionTo(Phase.WAIT_LOGIN_OR_DASH, "Restarting from homepage: $reason")
     wv.loadUrl(HOMEPAGE_URL)
     scheduleTick()
@@ -307,6 +547,10 @@ class DayEndForegroundService : Service() {
       l.contains("locked") || l.contains("blocked")
   }
 
+  private fun isCaptchaError(err: String): Boolean {
+    return err.lowercase(Locale.US).contains("captcha")
+  }
+
   private fun scheduleTick() {
     if (finished) return
     mainHandler.postDelayed({ runTick() }, 850L)
@@ -314,24 +558,25 @@ class DayEndForegroundService : Service() {
 
   private fun runTick() {
     if (finished) return
-    if (System.currentTimeMillis() - startedAtMs > (DayEndAlarmScheduler.getConfig(this)?.optLong("monitoringTimeoutMs", OVERALL_TIMEOUT_MS) ?: OVERALL_TIMEOUT_MS).coerceIn(60_000L, 1_800_000L)) {
+    val maxRunMs = (DayEndAlarmScheduler.getConfig(this)?.optLong("monitoringTimeoutMs", OVERALL_TIMEOUT_MS) ?: OVERALL_TIMEOUT_MS).coerceIn(60_000L, 1_800_000L)
+    if (System.currentTimeMillis() - startedAtMs > maxRunMs) {
       if (executeClicked && !timeoutVerificationStarted) {
         timeoutVerificationStarted = true
         verifyingAfterExecution = true
-        startedAtMs = System.currentTimeMillis() - (DayEndAlarmScheduler.getConfig(this)?.optLong("monitoringTimeoutMs", OVERALL_TIMEOUT_MS) ?: OVERALL_TIMEOUT_MS).coerceIn(60_000L, 1_800_000L) + 60_000L
+        startedAtMs = System.currentTimeMillis() - maxRunMs + 60_000L
         restartFromHomepage("Monitoring timed out; performing final verification without resubmission")
         return
       }
-      logStep("Overall 15-minute timeout reached in phase ${phase.name}")
+      logStep("Overall timeout reached in phase ${phase.name}")
       finishWithAlert(
         outcome = if (executeClicked) "uncertain" else "failed",
         workingDate = originalWorkingDate.ifEmpty { null },
         kind = if (executeClicked) "uncertain" else "failed",
-        title = if (executeClicked) "Day End Verification Uncertain" else "ERP Connection Timeout",
+        title = if (executeClicked) "Day End Verification Pending" else "ERP Connection Timeout",
         body = if (executeClicked) {
-          "Day End was triggered, but verification did not complete within 15 minutes. Check ERP before retrying."
+          "Day End was triggered, but verification did not finish in time. Open app to check ERP status."
         } else {
-          "Scheduled ERP check timed out after 15 minutes at step ${phase.name}."
+          "Unable to reach ERP server before timeout."
         }
       )
       return
@@ -343,6 +588,28 @@ class DayEndForegroundService : Service() {
       return
     }
 
+    if (webLoadError != null && !executeClicked) {
+      if (networkWaitStartedMs == 0L) networkWaitStartedMs = System.currentTimeMillis()
+      val errText = webLoadError ?: "Network error"
+      if (!isNetworkAvailable() && System.currentTimeMillis() - networkWaitStartedMs < 15_000L) {
+        updateProgressNotification("Network lost; waiting to reconnect...")
+        scheduleTick()
+        return
+      }
+      if (System.currentTimeMillis() - networkWaitStartedMs < 10_000L && isNetworkAvailable()) {
+        webLoadError = null
+        wv.loadUrl(HOMEPAGE_URL)
+        scheduleTick()
+        return
+      }
+      DayEndAlarmScheduler.updateSessionDiagnostics(this, if (errText.startsWith("HTTP ")) "server_unavailable" else "network_unavailable", null, errText)
+      if (mode == "auto_dayend" || mode == "daily_check" || mode == "retry_connection") {
+        DayEndAlarmScheduler.enqueueWorkManagerRetry(this, mode, requireNetwork = true)
+      }
+      finishNetworkError("Unable to reach ERP server ($errText).")
+      return
+    }
+
     when (phase) {
       Phase.WAIT_LOGIN_OR_DASH -> evalJs(wv, jsInspectNavigation()) { res ->
         val obj = parseObj(res) ?: run { scheduleTick(); return@evalJs }
@@ -351,17 +618,44 @@ class DayEndForegroundService : Service() {
           return@evalJs
         }
 
+        if (obj.optBoolean("serverDown", false)) {
+          DayEndAlarmScheduler.updateSessionDiagnostics(this, "server_unavailable", null, "ERP server error page")
+          finishNetworkError("ERP server is temporarily unavailable.")
+          return@evalJs
+        }
+
+        if (obj.optBoolean("multiLogin", false)) {
+          logStep("Multiple active session prompt detected; confirming.")
+          DayEndAlarmScheduler.updateSessionDiagnostics(this, "multiple_login_confirm", null, null)
+          evalJs(wv, jsConfirmMultipleLogin()) { scheduleTick() }
+          return@evalJs
+        }
+
         val loggedIn = obj.optBoolean("loggedIn", false)
         val pathname = obj.optString("pathname", "").lowercase(Locale.US)
         val fasVis = obj.optBoolean("fasVisible", false)
 
         if (loggedIn && (pathname.contains("/workflow") || fasVis)) {
-          transitionTo(Phase.WAIT_DASHBOARD, "Active ERP session detected at $pathname")
+          DayEndAlarmScheduler.updateSessionDiagnostics(this, if (fasVis) "dashboard_available" else "active_session", "not_required", null)
+          if (mode == "diag_session") {
+            finishQuiet("diag_ok", null, "ERP Session Active", "Existing authenticated session is active on ERP dashboard.")
+            return@evalJs
+          }
+          if (mode == "diag_captcha") {
+            finishQuiet("diag_ok", null, "CAPTCHA Not Required", "ERP session is already active; login CAPTCHA is not shown right now.")
+            return@evalJs
+          }
+          transitionTo(Phase.WAIT_DASHBOARD, "Existing ERP session valid.")
           scheduleTick()
           return@evalJs
         }
 
         if (obj.optBoolean("hasForm", false)) {
+          DayEndAlarmScheduler.updateSessionDiagnostics(this, "login_form", null, null)
+          if (mode == "diag_session") {
+            finishQuiet("diag_ok", null, "Login Required", "ERP homepage loaded at login form (no active session).")
+            return@evalJs
+          }
           if (loginAttempts >= MAX_LOGIN_ATTEMPTS) {
             logStep("Blocked extra login attempt beyond $MAX_LOGIN_ATTEMPTS")
             finishWithAlert(
@@ -369,38 +663,77 @@ class DayEndForegroundService : Service() {
               workingDate = originalWorkingDate.ifEmpty { null },
               kind = if (executeClicked) "uncertain" else "failed",
               title = "Maximum Login Attempts Reached",
-              body = "Auto-login stopped after $MAX_LOGIN_ATTEMPTS attempts to protect your ERP account."
+              body = "Auto-login stopped after $MAX_LOGIN_ATTEMPTS attempts. Tap to log in manually."
             )
             return@evalJs
           }
+
+          if (captchaWaitStartedMs == 0L) captchaWaitStartedMs = System.currentTimeMillis()
+          val captchaReady = obj.optBoolean("captchaReady", false)
           val captcha = obj.optString("hiddenCaptcha", "").trim()
-          if (captcha.isEmpty()) {
-            logStep("Hidden #Captcha field empty on login page")
-            finishWithAlert(
-              outcome = if (executeClicked) "uncertain" else "failed",
+          val waitedMs = System.currentTimeMillis() - captchaWaitStartedMs
+
+          if (!captchaReady) {
+            DayEndAlarmScheduler.updateSessionDiagnostics(this, "captcha_loading", "loading", null)
+            if (waitedMs < CAPTCHA_READY_WAIT_MS) {
+              updateProgressNotification("Waiting for CAPTCHA image...")
+              scheduleTick()
+              return@evalJs
+            }
+            DayEndAlarmScheduler.updateSessionDiagnostics(this, "captcha_loading", "failed", "CAPTCHA image did not finish loading")
+            if (mode == "diag_captcha") {
+              finishWithAlert("failed", null, "captcha", "CAPTCHA Loading Failed", "CAPTCHA image failed complete/naturalWidth readiness check.")
+              return@evalJs
+            }
+            DayEndAlarmScheduler.savePendingOperation(this, mode, "captcha_loading")
+            finishAttentionAlert(
+              outcome = "captcha_required",
               workingDate = originalWorkingDate.ifEmpty { null },
-              kind = if (executeClicked) "uncertain" else "failed",
-              title = "Auto-Login Unavailable",
-              body = "ERP login page did not expose hidden #Captcha field."
+              kind = "captcha",
+              title = "CAPTCHA Verification Required",
+              body = "CAPTCHA verification required. Tap to open login screen.",
+              targetRoute = "/login"
             )
             return@evalJs
           }
-          logStep("Login attempt ${loginAttempts + 1}/$MAX_LOGIN_ATTEMPTS: filling #UserName")
+
+          if (mode == "diag_captcha") {
+            val synced = captcha.isNotEmpty()
+            DayEndAlarmScheduler.updateSessionDiagnostics(this, "login_form", if (synced) "ready" else "manual_required", null)
+            finishQuiet("diag_ok", null, "CAPTCHA Loaded", if (synced) "CAPTCHA image loaded and synchronized." else "CAPTCHA image loaded (manual entry required).")
+            return@evalJs
+          }
+
+          if (captcha.isEmpty()) {
+            if (waitedMs < CAPTCHA_HIDDEN_WAIT_MS) {
+              scheduleTick()
+              return@evalJs
+            }
+            logStep("CAPTCHA requires manual verification.")
+            DayEndAlarmScheduler.updateSessionDiagnostics(this, "login_form", "manual_required", "CAPTCHA verification required")
+            DayEndAlarmScheduler.savePendingOperation(this, mode, "captcha_required")
+            finishAttentionAlert(
+              outcome = if (executeClicked) "uncertain" else "captcha_required",
+              workingDate = originalWorkingDate.ifEmpty { null },
+              kind = "captcha",
+              title = "CAPTCHA Verification Required",
+              body = "CAPTCHA verification required. Tap to enter CAPTCHA and resume.",
+              targetRoute = "/login"
+            )
+            return@evalJs
+          }
+
+          DayEndAlarmScheduler.updateSessionDiagnostics(this, "login_form", "ready", null)
+          logStep("Login attempt ${loginAttempts + 1}/$MAX_LOGIN_ATTEMPTS started.")
           evalJs(wv, jsStepSetUser(username)) {
-            transitionTo(Phase.WAIT_LOGIN_USER_SETTLE, "Username entered, waiting for WaitLoader")
+            transitionTo(Phase.WAIT_LOGIN_USER_SETTLE, "ERP login form populated.")
             scheduleTick()
           }
           return@evalJs
         }
 
         if (System.currentTimeMillis() - phaseEnteredMs > 30_000L) {
-          finishWithAlert(
-            outcome = if (executeClicked) "uncertain" else "failed",
-            workingDate = originalWorkingDate.ifEmpty { null },
-            kind = if (executeClicked) "uncertain" else "failed",
-            title = "ERP Homepage Not Ready",
-            body = "Could not detect ERP login form or dashboard at $pathname."
-          )
+          finishNetworkError("Could not detect ERP login form or dashboard.")
           return@evalJs
         }
         scheduleTick()
@@ -412,9 +745,13 @@ class DayEndForegroundService : Service() {
           scheduleTick()
           return@evalJs
         }
+        if (!obj.optBoolean("captchaReady", false)) {
+          scheduleTick()
+          return@evalJs
+        }
         val captcha = obj.optString("hiddenCaptcha", "").trim()
         evalJs(wv, jsStepSetPassLangCaptcha(password, captcha)) {
-          transitionTo(Phase.WAIT_LOGIN_PASS_SETTLE, "Password, Language & #Captcha filled, waiting for WaitLoader")
+          transitionTo(Phase.WAIT_LOGIN_PASS_SETTLE, "Submitting ERP credentials.")
           scheduleTick()
         }
       }
@@ -426,7 +763,7 @@ class DayEndForegroundService : Service() {
           return@evalJs
         }
         loginAttempts += 1
-        logStep("Submitting ERP Login button (attempt $loginAttempts/$MAX_LOGIN_ATTEMPTS)")
+        logStep("Submitting ERP Login (attempt $loginAttempts/$MAX_LOGIN_ATTEMPTS).")
         evalJs(wv, jsStepClickLogin()) { clickRes ->
           if (clickRes != "true") {
             finishWithAlert(
@@ -438,18 +775,50 @@ class DayEndForegroundService : Service() {
             )
             return@evalJs
           }
-          transitionTo(Phase.WAIT_DASHBOARD, "Waiting for dashboard /WorkFlow/Index")
+          transitionTo(Phase.WAIT_DASHBOARD, "Waiting for ERP dashboard.")
           scheduleTick()
         }
       }
 
       Phase.WAIT_DASHBOARD -> evalJs(wv, jsInspectNavigation()) { res ->
         val obj = parseObj(res) ?: run { scheduleTick(); return@evalJs }
+        if (obj.optBoolean("multiLogin", false)) {
+          logStep("Multiple active session prompt detected after login; confirming.")
+          DayEndAlarmScheduler.updateSessionDiagnostics(this, "multiple_login_confirm", null, null)
+          evalJs(wv, jsConfirmMultipleLogin()) { scheduleTick() }
+          return@evalJs
+        }
         val err = obj.optString("error", "").trim()
         if (err.isNotEmpty()) {
-          logStep("ERP login error observed: $err")
-          if (!isCredentialError(err) && loginAttempts < MAX_LOGIN_ATTEMPTS) {
-            restartFromHomepage("Retrying login after error: $err")
+          logStep("ERP login error: $err")
+          if (isCredentialError(err)) {
+            DayEndAlarmScheduler.updateSessionDiagnostics(this, "invalid_credentials", null, err)
+            DayEndAlarmScheduler.savePendingOperation(this, mode, "invalid_credentials")
+            finishAttentionAlert(
+              outcome = if (executeClicked) "uncertain" else "login_required",
+              workingDate = originalWorkingDate.ifEmpty { null },
+              kind = "login",
+              title = "ERP Login Required",
+              body = "ERP credentials were rejected. Tap to update login in app.",
+              targetRoute = "/login"
+            )
+            return@evalJs
+          }
+          if (isCaptchaError(err)) {
+            DayEndAlarmScheduler.updateSessionDiagnostics(this, "login_form", "manual_required", err)
+            DayEndAlarmScheduler.savePendingOperation(this, mode, "captcha_required")
+            finishAttentionAlert(
+              outcome = if (executeClicked) "uncertain" else "captcha_required",
+              workingDate = originalWorkingDate.ifEmpty { null },
+              kind = "captcha",
+              title = "CAPTCHA Verification Required",
+              body = "CAPTCHA verification required. Tap to enter CAPTCHA and resume.",
+              targetRoute = "/login"
+            )
+            return@evalJs
+          }
+          if (loginAttempts < MAX_LOGIN_ATTEMPTS) {
+            restartFromHomepage("Retrying login after error.")
             return@evalJs
           }
           finishWithAlert(
@@ -485,7 +854,9 @@ class DayEndForegroundService : Service() {
           (pathname.contains("/workflow") && System.currentTimeMillis() - phaseEnteredMs > 8_000L)
 
         if (loggedIn && onWorkflowIndex && fasVis) {
-          logStep("Dashboard ready at $pathname and li[id=\"2\"] visible; clicking FAS module")
+          try { CookieManager.getInstance().flush() } catch (_: Exception) {}
+          DayEndAlarmScheduler.updateSessionDiagnostics(this, "dashboard_available", "not_required", null)
+          logStep("Login successful. Opening FAS module.")
           evalJs(wv, jsClickFasModule()) { clickRaw ->
             val clickObj = parseObj(clickRaw)
             if (clickObj == null || !clickObj.optBoolean("ok", false)) {
@@ -499,7 +870,7 @@ class DayEndForegroundService : Service() {
               )
               return@evalJs
             }
-            transitionTo(Phase.WAIT_FAS_MENU, "Clicked li[id=\"2\"], waiting for FAS navigation menu")
+            transitionTo(Phase.WAIT_FAS_MENU, "Opening FAS navigation menu.")
             scheduleTick()
           }
           return@evalJs
@@ -511,7 +882,7 @@ class DayEndForegroundService : Service() {
             workingDate = originalWorkingDate.ifEmpty { null },
             kind = if (executeClicked) "uncertain" else "failed",
             title = "ERP Dashboard Timeout",
-            body = "Dashboard /WorkFlow/Index or FAS module li[id=2] did not finish loading (path: $pathname)."
+            body = "ERP dashboard did not finish loading within timeout."
           )
           return@evalJs
         }
@@ -530,7 +901,7 @@ class DayEndForegroundService : Service() {
         }
 
         if (obj.optBoolean("dayEndMenuVisible", false)) {
-          logStep("FAS menu ready; clicking Day End navigation menu")
+          logStep("Opening Day End page.")
           evalJs(wv, jsClickDayEndMenu()) { clickRaw ->
             val clickObj = parseObj(clickRaw)
             if (clickObj == null || !clickObj.optBoolean("ok", false)) {
@@ -543,13 +914,10 @@ class DayEndForegroundService : Service() {
               )
               return@evalJs
             }
-            val href = clickObj.optString("href", "")
-            val sel = clickObj.optString("selector", "")
-            logStep("Clicked Day End menu ($sel -> $href)")
             if (verifyingAfterExecution) {
-              transitionTo(Phase.WAIT_VERIFY_AFTER_DAYEND, "Loading Day End page for verification")
+              transitionTo(Phase.WAIT_VERIFY_AFTER_DAYEND, "Loading Day End page for verification.")
             } else {
-              transitionTo(Phase.WAIT_DAYEND_READY, "Loading Day End page controls")
+              transitionTo(Phase.WAIT_DAYEND_READY, "Checking Day End working date and pending vouchers.")
             }
             scheduleTick()
           }
@@ -597,7 +965,7 @@ class DayEndForegroundService : Service() {
         }
 
         val summary = obj.optString("summary", "")
-        logStep("Day End data ready: date=$dateIso $summary")
+        logStep("Working date=$dateIso validated.")
 
         val sessionUser = obj.optString("account")
         if (!sessionUser.equals(username, true)) {
@@ -617,31 +985,53 @@ class DayEndForegroundService : Service() {
               val reason = obj.optString("blockReason", "")
               val ready = reason.isEmpty() && monitor.optBoolean("ok")
               finishQuiet(if (ready) "test_ready" else "blocked", dateIso, "Read-only Day End Test",
-                "ERP login, FAS, Day End page and native service OK. Data: " + (if (reason.isEmpty()) "ready" else reason) +
+                "ERP login, FAS, Day End page and native service OK. Working date: $dateIso. Data: " + (if (reason.isEmpty()) "ready" else reason) +
                 "; monitoring: " + (if (monitor.optBoolean("ok")) "available" else monitor.optString("error")) + ". No transaction submitted.")
             }
           }
           return@evalJs
         }
+
+        if (mode == "retry_connection") {
+          val pending = DayEndAlarmScheduler.pendingExecution(this)
+          if (pending != null && pending.optBoolean("submitted")) {
+            val prevDate = pending.optString("date")
+            if (dateIso > prevDate) {
+              DayEndAlarmScheduler.recordCompletedWorkingDate(this, prevDate)
+              finishQuiet("auto_success", dateIso, "Day End Verified", "Day End completed and verified. New ERP Working Date: $dateIso.")
+            } else {
+              finishWithAlert("uncertain", dateIso, "uncertain", "Verification Pending", "ERP working date is $dateIso. Check ERP status before retrying.")
+            }
+            return@evalJs
+          }
+          // Fall through cleanly to read-only check without blindly submitting Auto Day End
+        }
+
         if (mode == "auto_dayend") {
+          if (DayEndAlarmScheduler.isWorkingDateAlreadyCompleted(this, dateIso)) {
+            logStep("Working date $dateIso already completed earlier -> skipping duplicate run.")
+            finishQuiet("already_done", dateIso, "Day End Already Completed", "Today's Day End is already completed. ERP Working Date is $dateIso.")
+            return@evalJs
+          }
           val record = DayEndAlarmScheduler.acquireExecution(this, "native", dateIso, executionKind, username)
-          if (record == null) { finishQuiet("blocked", dateIso, "Day End Locked", "Another execution owns the lock."); return@evalJs }
+          if (record == null) { finishQuiet("blocked", dateIso, "Day End Locked", "Another Day End execution is already in progress."); return@evalJs }
           ownsExecution = true
           originalWorkingDate = record.optString("date")
           executionKind = record.optString("kind", "normal")
           if (record.optBoolean("submitted")) {
             executeClicked = true
             if (dateIso > originalWorkingDate) {
-              finishQuiet("auto_success", dateIso, "Auto Day End Successful", "Previously submitted Day End verified. New ERP date: " + dateIso)
+              DayEndAlarmScheduler.recordCompletedWorkingDate(this, originalWorkingDate)
+              finishQuiet("auto_success", dateIso, "Day End Successful", "Previously submitted Day End verified. New ERP Working Date: $dateIso.")
               return@evalJs
             }
             if (dateIso != originalWorkingDate) {
-              finishWithAlert("uncertain", dateIso, "uncertain", "Verification pending", "ERP working date changed unexpectedly.")
+              finishWithAlert("uncertain", dateIso, "uncertain", "Verification Pending", "ERP working date changed unexpectedly.")
               return@evalJs
             }
             processStarted = true
             evalJs(wv, jsInstallMonitor()) {
-              transitionTo(Phase.MONITOR_PROGRESS, "Resuming persisted submission without replay")
+              transitionTo(Phase.MONITOR_PROGRESS, "Resuming monitoring without replay.")
               scheduleTick()
             }
             return@evalJs
@@ -650,24 +1040,24 @@ class DayEndForegroundService : Service() {
 
         val today = todayIstIso()
         if (dateIso > today) {
-          logStep("Working date $dateIso > today $today -> already completed")
+          logStep("Working date $dateIso > today $today -> already completed.")
           finishQuiet(
             outcome = "already_done",
             workingDate = dateIso,
             title = "Day End Already Completed",
-            body = "Today's Day End is already done. ERP Working Date is $dateIso."
+            body = "Today's Day End is already completed. ERP Working Date is $dateIso."
           )
           return@evalJs
         }
 
-        if (mode == "daily_check") {
-          logStep("Daily Check detected pending Day End for $dateIso")
+        if (mode == "daily_check" || mode == "retry_connection") {
+          logStep("Daily Check detected pending Day End for $dateIso.")
           finishWithAlert(
             outcome = "pending_alert",
             workingDate = dateIso,
             kind = "pending",
             title = "Day End Pending for Today!",
-            body = "ERP Working Date is still $dateIso. Please run Day End now."
+            body = "Today's Day End is still pending (Working Date: $dateIso). Open app to run Day End."
           )
           return@evalJs
         }
@@ -675,35 +1065,35 @@ class DayEndForegroundService : Service() {
         // mode == "auto_dayend"
         val blockReason = obj.optString("blockReason", "").trim()
         if (blockReason.isNotEmpty()) {
-          logStep("Auto Day End blocked by validation: $blockReason")
+          logStep("Auto Day End blocked: $blockReason")
           finishWithAlert(
             outcome = "blocked",
             workingDate = dateIso,
             kind = "failed",
-            title = "Auto Day End Blocked",
-            body = "Cannot run Auto Day End for $dateIso: $blockReason"
+            title = "Day End Failed",
+            body = "Auto Day End blocked for $dateIso: $blockReason"
           )
           return@evalJs
         }
 
         originalWorkingDate = dateIso
         DayEndAlarmScheduler.recordExecutionPhase(this, "native", "READY")
-        logStep("All validations passed for $dateIso; clicking btnexecuteprocess")
+        logStep("All validations passed ($summary). Starting Day End.")
         evalJs(wv, jsInstallMonitor()) { evalJs(wv, jsClickExecuteButton()) { clickRaw ->
           val clickObj = parseObj(clickRaw)
           if (clickObj == null || !clickObj.optBoolean("ok", false)) {
             val errCode = clickObj?.optString("error", "Day End button unavailable") ?: "Day End button unavailable"
-            logStep("btnexecuteprocess click rejected: $errCode")
+            logStep("Day End button rejected: $errCode")
             finishWithAlert(
               outcome = "failed",
               workingDate = dateIso,
               kind = "failed",
-              title = "Auto Day End Failed",
+              title = "Day End Failed",
               body = errCode
             )
           } else {
             executeClicked = true
-            transitionTo(Phase.WAIT_CONFIRM, "Clicked btnexecuteprocess; waiting for ERP confirmation modal")
+            transitionTo(Phase.WAIT_CONFIRM, "Day End button clicked; awaiting confirmation dialog.")
             scheduleTick()
           }
         } }
@@ -717,11 +1107,10 @@ class DayEndForegroundService : Service() {
           return@evalJs
         }
         if (obj.optBoolean("swVisible", false)) {
-          val hasCancel = obj.optBoolean("swHasCancel", false)
           val text = obj.optString("swText", "")
           logStep("Confirmation dialog visible: $text")
           if (isErrorDialog(text) || obj.optBoolean("swErrorIcon")) {
-            finishWithAlert("failed", originalWorkingDate, "failed", "Auto Day End Rejected", text)
+            finishWithAlert("failed", originalWorkingDate, "failed", "Day End Failed", text)
             return@evalJs
           }
           val dateMatch = Regex("""\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})\b""").find(text)?.value
@@ -732,21 +1121,21 @@ class DayEndForegroundService : Service() {
             return@evalJs
           }
           if (!DayEndAlarmScheduler.markSubmitted(this, "native")) {
-            finishWithAlert("failed", originalWorkingDate, "failed", "Execution state unavailable", "No confirmation sent")
+            finishWithAlert("failed", originalWorkingDate, "failed", "Execution State Unavailable", "Could not persist Day End lock.")
             return@evalJs
           }
           evalJs(wv, jsClickSweetAlertConfirm("Yes", text)) { clicked ->
             if (clicked != "true") {
-              finishWithAlert("uncertain", originalWorkingDate, "uncertain", "Verification pending", "Confirmation click unverified")
+              finishWithAlert("uncertain", originalWorkingDate, "uncertain", "Verification Pending", "Confirmation click unverified.")
             } else {
-              transitionTo(Phase.PROCESS_STARTED, "Day End submitted; waiting for informational OK popup")
+              transitionTo(Phase.PROCESS_STARTED, "Auto Day End started; waiting for Process Started popup.")
               scheduleTick()
             }
           }
           return@evalJs
         }
         if (obj.optBoolean("monVisible", false) || obj.optBoolean("hfVisible", false)) {
-          finishWithAlert("uncertain", originalWorkingDate, "uncertain", "Unexpected monitor", "No verified confirmation; no further submission")
+          finishWithAlert("uncertain", originalWorkingDate, "uncertain", "Unexpected Monitor", "No verified confirmation; no further submission.")
           return@evalJs
         }
         if (System.currentTimeMillis() - phaseEnteredMs > 25_000L) {
@@ -754,8 +1143,8 @@ class DayEndForegroundService : Service() {
             outcome = "uncertain",
             workingDate = originalWorkingDate,
             kind = "uncertain",
-            title = "Auto Day End Status Uncertain",
-            body = "Day End button was clicked, but ERP confirmation/monitor did not appear. Verify ERP before retrying."
+            title = "Day End Status Uncertain",
+            body = "Confirmation dialog did not appear. Verify ERP status before retrying."
           )
           return@evalJs
         }
@@ -771,13 +1160,13 @@ class DayEndForegroundService : Service() {
         }
         if (obj.optBoolean("swVisible")) {
           val text = obj.optString("swText")
-          logStep("Server response received: " + text)
+          logStep("Server response: $text")
           if (isErrorDialog(text) || obj.optBoolean("swErrorIcon")) {
-            finishWithAlert("failed", originalWorkingDate, "failed", "ERP Error", text)
+            finishWithAlert("failed", originalWorkingDate, "failed", "Day End Failed", text)
             return@evalJs
           }
           if (!obj.optString("swButton").equals("OK", true) || obj.optBoolean("swHasCancel")) {
-            finishWithAlert("uncertain", originalWorkingDate, "uncertain", "Unexpected ERP dialog", text)
+            finishWithAlert("uncertain", originalWorkingDate, "uncertain", "Unexpected ERP Dialog", text)
             return@evalJs
           }
           if (text.equals("Day ended successfully", true)) {
@@ -788,14 +1177,14 @@ class DayEndForegroundService : Service() {
             if (clicked == "true") {
               processStarted = true
               DayEndAlarmScheduler.recordExecutionPhase(this, "native", "PROCESS_STARTED")
-              if (phase == Phase.PROCESS_STARTED) transitionTo(Phase.MONITOR_PROGRESS, "Process started popup dismissed with OK")
+              if (phase == Phase.PROCESS_STARTED) transitionTo(Phase.MONITOR_PROGRESS, "Process Started OK handled; monitoring Day End progress.")
             }
             scheduleTick()
           }
           return@evalJs
         }
         if (obj.optBoolean("monHasFailure")) {
-          finishWithAlert("failed", originalWorkingDate, "failed", "ERP Error", obj.optString("monText"))
+          finishWithAlert("failed", originalWorkingDate, "failed", "Day End Failed", obj.optString("monText"))
           return@evalJs
         }
         evalJs(wv, jsReadMonitor()) { raw ->
@@ -805,14 +1194,14 @@ class DayEndForegroundService : Service() {
             lastResponseSequence = last.optInt("sequence")
             if (!last.optBoolean("ok")) {
               val err = last.optString("error")
-              logStep("Monitoring response: " + err)
+              logStep("Monitoring response: $err")
               if (err == "session_expired") {
                 verifyingAfterExecution = true
                 restartFromHomepage("Monitoring session expired")
                 return@evalJs
               }
             } else {
-              logStep("Monitoring in progress; ShowMessage=" + last.optBoolean("showMessage") + "; CAMS=" + last.optBoolean("cams"))
+              logStep("Day End processing; ShowMessage=" + last.optBoolean("showMessage") + "; CAMS=" + last.optBoolean("cams"))
               if (last.optString("kind") == executionKind && last.optBoolean("completed")) serverCompleted = true
             }
           }
@@ -827,11 +1216,11 @@ class DayEndForegroundService : Service() {
           val canClose = obj.optBoolean("monCloseVisible") || obj.optBoolean("hfCloseVisible")
           val modalVisible = obj.optBoolean("monVisible") || obj.optBoolean("hfVisible")
           if (done && elapsed >= 1500L && (canClose || !modalVisible || elapsed >= 5000L)) {
-            logStep("ERP completion detected")
+            logStep("Day End completion detected; closing monitor.")
             evalJs(wv, jsCloseMonitor(executionKind)) {
               verifyingAfterExecution = true
               reloadStartedAtMs = System.currentTimeMillis()
-              transitionTo(Phase.WAIT_LOGIN_OR_DASH, "Close handled; verifying working date")
+              transitionTo(Phase.WAIT_LOGIN_OR_DASH, "Verifying updated working date.")
               wv.loadUrl(HOMEPAGE_URL)
               scheduleTick()
             }
@@ -865,7 +1254,7 @@ class DayEndForegroundService : Service() {
                 workingDate = originalWorkingDate,
                 kind = "uncertain",
                 title = "Date Verification Timeout",
-                body = "Auto Day End finished, but Day End page did not reload via FAS menu within timeout."
+                body = "Auto Day End finished, but verification reload timed out."
               )
               return@evalJs
             }
@@ -873,44 +1262,45 @@ class DayEndForegroundService : Service() {
             return@evalJs
           }
           val newDate = normalizeDateIso(obj.optString("workingDate", ""))
-          logStep("Post-execution workingDate=$newDate (previous=$originalWorkingDate)")
+          logStep("Verified working date=$newDate (previous=$originalWorkingDate)")
           if (newDate == null) {
             finishWithAlert(
               outcome = "uncertain",
               workingDate = originalWorkingDate,
               kind = "uncertain",
               title = "Date Verification Failed",
-              body = "Auto Day End finished, but working date could not be read after navigation reload."
+              body = "Auto Day End finished, but working date could not be read."
             )
             return@evalJs
           }
           if (!obj.optString("account").equals(username, true)) {
-            finishWithAlert("uncertain", originalWorkingDate, "uncertain", "Verification pending", "ERP account mismatch")
+            finishWithAlert("uncertain", originalWorkingDate, "uncertain", "Verification Pending", "ERP account mismatch.")
             return@evalJs
           }
           if (newDate > originalWorkingDate) {
+            DayEndAlarmScheduler.recordCompletedWorkingDate(this, originalWorkingDate)
             finishQuiet(
               outcome = "auto_success",
               workingDate = newDate,
-              title = "Auto Day End Successful",
-              body = "Day End completed and verified. New ERP Working Date: $newDate."
+              title = "Day End Successful",
+              body = "Day End completed successfully. New Working Date: $newDate."
             )
           } else if (!serverCompleted && executeClicked && newDate == originalWorkingDate && !timeoutVerificationStarted) {
             verifyingAfterExecution = false
             processStarted = true
             evalJs(wv, jsInstallMonitor()) {
-              transitionTo(Phase.MONITOR_PROGRESS, "Date unchanged after reconnect; resuming monitoring without submission")
+              transitionTo(Phase.MONITOR_PROGRESS, "Date unchanged after reconnect; resuming monitoring without submission.")
               scheduleTick()
             }
           } else if (++verificationAttempts < 3) {
-            restartFromHomepage("Date unchanged; retrying verification only")
+            restartFromHomepage("Date unchanged; retrying verification only.")
           } else {
             finishWithAlert(
               outcome = "uncertain",
               workingDate = newDate,
               kind = "uncertain",
-              title = "Auto Day End Not Verified",
-              body = if (serverCompleted) "Day End completed — date verification pending. Working date: $newDate." else "Day End submission status uncertain; date verification pending. Working date: $newDate."
+              title = "Date Verification Pending",
+              body = "Day End status needs verification. Current Working Date: $newDate."
             )
           }
         }
@@ -974,8 +1364,85 @@ class DayEndForegroundService : Service() {
     finished = true
     phase = Phase.DONE
     if (ownsExecution) { DayEndAlarmScheduler.releaseExecution(this, "native", outcome == "auto_success"); ownsExecution = false }
+    DayEndAlarmScheduler.updateServiceStatus(this, "idle")
     saveLastRunRecord(outcome, workingDate, body)
-    postStatusNotification(title, body)
+    val channel = if (outcome == "auto_success" || outcome == "already_done" || outcome == "test_ready" || outcome == "diag_ok") CHANNEL_SUCCESS else CHANNEL_REMINDERS
+    postNotificationWithActions(
+      channelId = channel,
+      notifId = NOTIF_ID_STATUS,
+      title = title,
+      body = body,
+      targetRoute = "/dayend",
+      urgent = false,
+      showRetryAction = false
+    )
+    cleanupAndStop()
+  }
+
+  private fun finishNetworkError(body: String) {
+    if (finished) return
+    finished = true
+    phase = Phase.DONE
+    if (ownsExecution) { DayEndAlarmScheduler.releaseExecution(this, "native", false); ownsExecution = false }
+    DayEndAlarmScheduler.updateServiceStatus(this, "idle", body)
+    saveLastRunRecord("failed", originalWorkingDate.ifEmpty { null }, body)
+    DayEndAlarmScheduler.savePendingAlert(
+      this,
+      JSONObject()
+        .put("kind", "failed")
+        .put("title", "ERP Connection Problem")
+        .put("body", body)
+        .put("vibrate", false)
+        .put("targetRoute", "/dayend")
+        .put("timestamp", System.currentTimeMillis())
+    )
+    postNotificationWithActions(
+      channelId = CHANNEL_FAILED,
+      notifId = NOTIF_ID_URGENT,
+      title = "ERP Connection Problem",
+      body = body,
+      targetRoute = "/dayend",
+      urgent = true,
+      showRetryAction = !executeClicked
+    )
+    cleanupAndStop()
+  }
+
+  private fun finishAttentionAlert(
+    outcome: String,
+    workingDate: String?,
+    kind: String,
+    title: String,
+    body: String,
+    targetRoute: String
+  ) {
+    if (finished) return
+    finished = true
+    phase = Phase.DONE
+    if (ownsExecution) { DayEndAlarmScheduler.releaseExecution(this, "native", false); ownsExecution = false }
+    DayEndAlarmScheduler.updateServiceStatus(this, "idle", body)
+    saveLastRunRecord(outcome, workingDate, body)
+    DayEndAlarmScheduler.savePendingAlert(
+      this,
+      JSONObject()
+        .put("kind", kind)
+        .put("title", title)
+        .put("body", body)
+        .put("vibrate", true)
+        .put("targetRoute", targetRoute)
+        .put("timestamp", System.currentTimeMillis())
+    )
+    triggerDirectVibration()
+    showCompactOverlayIfGranted(title, body, targetRoute)
+    postNotificationWithActions(
+      channelId = CHANNEL_ATTENTION,
+      notifId = NOTIF_ID_ATTENTION,
+      title = title,
+      body = body,
+      targetRoute = targetRoute,
+      urgent = true,
+      showRetryAction = false
+    )
     cleanupAndStop()
   }
 
@@ -990,6 +1457,7 @@ class DayEndForegroundService : Service() {
     finished = true
     phase = Phase.DONE
     if (ownsExecution) { DayEndAlarmScheduler.releaseExecution(this, "native", outcome == "auto_success"); ownsExecution = false }
+    DayEndAlarmScheduler.updateServiceStatus(this, "idle", if (outcome == "pending_alert") null else body)
     saveLastRunRecord(outcome, workingDate, body)
     DayEndAlarmScheduler.savePendingAlert(
       this,
@@ -998,10 +1466,21 @@ class DayEndForegroundService : Service() {
         .put("title", title)
         .put("body", body)
         .put("vibrate", true)
+        .put("targetRoute", "/dayend")
         .put("timestamp", System.currentTimeMillis())
     )
     triggerDirectVibration()
-    postUrgentNotification(title, body)
+    showCompactOverlayIfGranted(title, body, "/dayend")
+    val channel = if (kind == "pending") CHANNEL_REMINDERS else CHANNEL_FAILED
+    postNotificationWithActions(
+      channelId = channel,
+      notifId = NOTIF_ID_URGENT,
+      title = title,
+      body = body,
+      targetRoute = "/dayend",
+      urgent = true,
+      showRetryAction = false
+    )
     cleanupAndStop()
   }
 
@@ -1039,109 +1518,195 @@ class DayEndForegroundService : Service() {
     } catch (_: Exception) {}
   }
 
-  private fun createNotificationChannels() {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-    val bgChannel = NotificationChannel(
-      CHANNEL_BG,
-      "Background ERP Scheduler",
-      NotificationManager.IMPORTANCE_LOW
-    )
-    val statusChannel = NotificationChannel(
-      CHANNEL_STATUS,
-      "Day End Status Updates",
-      NotificationManager.IMPORTANCE_DEFAULT
-    )
-    val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-      ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-    val urgentChannel = NotificationChannel(
-      CHANNEL_URGENT,
-      "Day End Urgent Alerts",
-      NotificationManager.IMPORTANCE_HIGH
-    ).apply {
-      enableVibration(true)
-      vibrationPattern = longArrayOf(0, 700, 300, 700, 300, 900)
-      lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-      setBypassDnd(true)
-      setSound(
-        alarmUri,
-        AudioAttributes.Builder()
-          .setUsage(AudioAttributes.USAGE_ALARM)
-          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-          .build()
-      )
-    }
-    nm.createNotificationChannel(bgChannel)
-    nm.createNotificationChannel(statusChannel)
-    nm.createNotificationChannel(urgentChannel)
-  }
-
-  private fun buildBgNotification(mode: String): Notification {
-    val label = if (mode == "auto_dayend") {
-      "Running scheduled Auto Day End..."
-    } else {
-      "Checking live ERP Day End status..."
-    }
-    return NotificationCompat.Builder(this, CHANNEL_BG)
-      .setSmallIcon(applicationInfo.icon)
-      .setContentTitle("PACS Day End")
-      .setContentText(label)
-      .setOngoing(true)
-      .setPriority(NotificationCompat.PRIORITY_LOW)
-      .build()
-  }
-
-  private fun postStatusNotification(title: String, body: String) {
-    val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-    val pi = PendingIntent.getActivity(
-      this,
-      7101,
-      launchIntent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-    )
-    val notif = NotificationCompat.Builder(this, CHANNEL_STATUS)
-      .setSmallIcon(applicationInfo.icon)
-      .setContentTitle(title)
-      .setContentText(body)
-      .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-      .setAutoCancel(true)
-      .setContentIntent(pi)
-      .build()
-    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    nm.notify(NOTIF_ID_STATUS, notif)
-  }
-
-  private fun postUrgentNotification(title: String, body: String) {
+  private fun buildBgNotification(mode: String, statusText: String): Notification {
     val launchIntent = (packageManager.getLaunchIntentForPackage(packageName) ?: Intent()).apply {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-      putExtra("alert_urgent", true)
+      putExtra("target_route", "/dayend")
     }
     val pi = PendingIntent.getActivity(
       this,
-      7102,
+      7100,
       launchIntent,
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
-    val notif = NotificationCompat.Builder(this, CHANNEL_URGENT)
+    val title = if (mode == "auto_dayend") "Auto Day End" else "PACS Day End"
+    return NotificationCompat.Builder(this, CHANNEL_PROGRESS)
+      .setSmallIcon(applicationInfo.icon)
+      .setContentTitle(title)
+      .setContentText(statusText)
+      .setOngoing(true)
+      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+      .setContentIntent(pi)
+      .build()
+  }
+
+  private fun postNotificationWithActions(
+    channelId: String,
+    notifId: Int,
+    title: String,
+    body: String,
+    targetRoute: String,
+    urgent: Boolean,
+    showRetryAction: Boolean
+  ) {
+    val launchIntent = (packageManager.getLaunchIntentForPackage(packageName) ?: Intent()).apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+      putExtra("alert_urgent", urgent)
+      putExtra("target_route", targetRoute)
+    }
+    val mainPi = PendingIntent.getActivity(
+      this,
+      notifId + 100,
+      launchIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
+    // Keep lock-screen text free of financial amounts, passwords, or account numbers.
+    val builder = NotificationCompat.Builder(this, channelId)
       .setSmallIcon(applicationInfo.icon)
       .setContentTitle(title)
       .setContentText(body)
       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-      .setCategory(NotificationCompat.CATEGORY_ALARM)
-      .setPriority(NotificationCompat.PRIORITY_MAX)
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-      .setVibrate(longArrayOf(0, 700, 300, 700, 300, 900))
-      .setFullScreenIntent(pi, true)
-      .setContentIntent(pi)
       .setAutoCancel(true)
-      .build()
+      .setContentIntent(mainPi)
+
+    if (urgent) {
+      builder.setPriority(NotificationCompat.PRIORITY_HIGH)
+      if (channelId == CHANNEL_REMINDERS) {
+        builder.setCategory(NotificationCompat.CATEGORY_ALARM)
+        builder.setVibrate(longArrayOf(0, 700, 300, 700, 300, 900))
+        builder.setFullScreenIntent(mainPi, true)
+      }
+    }
+
+    if (targetRoute == "/login") {
+      val loginLabel = if (channelId == CHANNEL_ATTENTION && body.contains("CAPTCHA", ignoreCase = true)) {
+        "Enter CAPTCHA"
+      } else {
+        "Login Now"
+      }
+      builder.addAction(0, loginLabel, mainPi)
+    } else {
+      val primaryLabel = if (channelId == CHANNEL_REMINDERS) "Open App" else "View Status"
+      builder.addAction(0, primaryLabel, mainPi)
+    }
+
+    if (showRetryAction) {
+      val retryIntent = Intent(this, DayEndAlarmReceiver::class.java).apply {
+        action = DayEndAlarmScheduler.ACTION_RETRY_CONNECTION
+      }
+      val retryPi = PendingIntent.getBroadcast(
+        this,
+        7301,
+        retryIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+      builder.addAction(0, "Retry Connection", retryPi)
+    }
+
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    nm.notify(NOTIF_ID_URGENT, notif)
+    nm.notify(notifId, builder.build())
+  }
+
+  private fun showCompactOverlayIfGranted(title: String, body: String, targetRoute: String) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+      return
+    }
+    mainHandler.post {
+      try {
+        removeOverlaySafely()
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val dp = { v: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt() }
+
+        val card = LinearLayout(applicationContext).apply {
+          orientation = LinearLayout.VERTICAL
+          setPadding(dp(16), dp(14), dp(16), dp(14))
+          background = GradientDrawable().apply {
+            setColor(Color.parseColor("#162133"))
+            setStroke(dp(2), Color.parseColor("#3B82F6"))
+            cornerRadius = dp(16).toFloat()
+          }
+        }
+
+        val titleView = TextView(applicationContext).apply {
+          text = title
+          setTextColor(Color.WHITE)
+          setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+          setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        val bodyView = TextView(applicationContext).apply {
+          text = body
+          setTextColor(Color.parseColor("#CBD5E1"))
+          setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+          setPadding(0, dp(6), 0, dp(12))
+        }
+
+        val btnRow = LinearLayout(applicationContext).apply {
+          orientation = LinearLayout.HORIZONTAL
+          gravity = Gravity.END
+        }
+        val dismissBtn = Button(applicationContext).apply {
+          text = "Dismiss"
+          setOnClickListener { removeOverlaySafely() }
+        }
+        val openBtn = Button(applicationContext).apply {
+          text = if (targetRoute == "/login") "Login Now" else "Open App"
+          setOnClickListener {
+            removeOverlaySafely()
+            val launch = (packageManager.getLaunchIntentForPackage(packageName) ?: Intent()).apply {
+              flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+              putExtra("target_route", targetRoute)
+              putExtra("alert_urgent", true)
+            }
+            startActivity(launch)
+          }
+        }
+        btnRow.addView(dismissBtn)
+        btnRow.addView(openBtn)
+        card.addView(titleView)
+        card.addView(bodyView)
+        card.addView(btnRow)
+
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+          @Suppress("DEPRECATION")
+          WindowManager.LayoutParams.TYPE_PHONE
+        }
+        val params = WindowManager.LayoutParams(
+          WindowManager.LayoutParams.MATCH_PARENT,
+          WindowManager.LayoutParams.WRAP_CONTENT,
+          overlayType,
+          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+          PixelFormat.TRANSLUCENT
+        ).apply {
+          gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+          y = dp(48)
+        }
+        wm.addView(card, params)
+        overlayView = card
+        mainHandler.postDelayed({ removeOverlaySafely() }, 20_000L)
+      } catch (_: Exception) {}
+    }
+  }
+
+  private fun removeOverlaySafely() {
+    val v = overlayView ?: return
+    overlayView = null
+    try {
+      val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+      wm.removeViewImmediate(v)
+    } catch (_: Exception) {}
   }
 
   private fun cleanupAndStop() {
     mainHandler.removeCallbacksAndMessages(null)
+    removeOverlaySafely()
+    try {
+      CookieManager.getInstance().flush()
+    } catch (_: Exception) {}
     try {
       webView?.stopLoading()
       webView?.destroy()
@@ -1161,6 +1726,7 @@ class DayEndForegroundService : Service() {
 
   override fun onDestroy() {
     if (ownsExecution) DayEndAlarmScheduler.releaseExecution(this, "native", false)
+    removeOverlaySafely()
     super.onDestroy()
     ioExecutor.shutdownNow()
     try {
@@ -1201,8 +1767,17 @@ class DayEndForegroundService : Service() {
       var form=!!(u && vis(u));
       var signOut=document.querySelector('a[href="/Account/signout"]');
       var cap=document.querySelector('#Captcha, input[name="Captcha"]');
+      var capImg=document.querySelector('#imgcapt');
+      var capSrc=capImg?(capImg.currentSrc||capImg.src||''):'';
+      var capSrcOk=!!(capSrc&&capSrc!=='about:blank'&&capSrc.indexOf('data:image/svg')!==0);
+      var capReady=!!(ready&&capImg&&capImg.complete&&(capImg.naturalWidth||0)>0&&capSrcOk);
       var e=document.querySelector('.error-msg');
       var err=(e && vis(e))?(e.textContent||'').trim():'';
+      var sw=document.querySelector('.sweet-alert.visible, .swal2-popup');
+      var swText=(sw&&vis(sw))?((sw.textContent||'').replace(/\s+/g,' ').trim()):'';
+      var multiLogin=/already\s+logged\s+in|active\s+session|another\s+(?:device|browser|session)|terminate\s+existing|continue\s+login/i.test(swText+' '+err);
+      var bodyTxt=((document.body&&document.body.innerText)||'').slice(0,1000);
+      var serverDown=/server\s+error\s+in\s+\x27\/\x27\s+application|service\s+unavailable|502\s+bad\s+gateway|503\s+service|504\s+gateway/i.test(document.title+' '+bodyTxt);
       var pathname=(window.location&&window.location.pathname)?window.location.pathname:'';
       var fasLi=document.querySelector('li[id="2"]');
       var fasVis=!!(fasLi && vis(fasLi));
@@ -1213,12 +1788,28 @@ class DayEndForegroundService : Service() {
         loaderActive:loaderActive,
         pathname:pathname,
         hasForm:form,
-        loggedIn:!!signOut,
+        loggedIn:!!signOut&&!form,
+        captchaReady:capReady,
         hiddenCaptcha:cap?(cap.value||'').trim():'',
         error:err,
+        multiLogin:multiLogin,
+        serverDown:serverDown,
         fasVisible:fasVis,
         dayEndMenuVisible:deVis
       });
+    })()
+  """.trimIndent()
+
+  private fun jsConfirmMultipleLogin(): String = """
+    (function(){
+      var sw=document.querySelector('.sweet-alert.visible, .swal2-popup');
+      if(!sw)return false;
+      var txt=(sw.textContent||'').replace(/\s+/g,' ').trim();
+      if(/already\s+logged\s+in|active\s+session|another\s+(?:device|browser|session)|terminate\s+existing|continue\s+login/i.test(txt)){
+        var btn=sw.querySelector('button.confirm, .swal2-confirm');
+        if(btn){btn.click();return true;}
+      }
+      return false;
     })()
   """.trimIndent()
 

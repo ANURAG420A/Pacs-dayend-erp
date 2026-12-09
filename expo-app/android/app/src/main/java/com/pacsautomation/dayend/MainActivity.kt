@@ -1,6 +1,7 @@
 package com.pacsautomation.dayend
 import expo.modules.splashscreen.SplashScreenManager
 
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 
@@ -21,7 +22,27 @@ class MainActivity : ReactActivity() {
     SplashScreenManager.registerOnActivity(this)
     // @generated end expo-splashscreen
     super.onCreate(null)
-    if (intent?.getBooleanExtra("alert_urgent", false) == true) {
+    handleSchedulerIntent(intent)
+  }
+
+  /**
+   * Returns the name of the main component registered from JavaScript. This is used to schedule
+   * rendering of the component.
+   */
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleSchedulerIntent(intent)
+  }
+
+  private fun handleSchedulerIntent(intent: Intent?) {
+    if (intent == null) return
+    val route = intent.getStringExtra("target_route")
+    if (!route.isNullOrBlank()) {
+      DayEndAlarmScheduler.setInitialNotificationRoute(this, route)
+    }
+    if (intent.getBooleanExtra("alert_urgent", false)) {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
         setShowWhenLocked(true)
         setTurnScreenOn(true)
@@ -29,10 +50,6 @@ class MainActivity : ReactActivity() {
     }
   }
 
-  /**
-   * Returns the name of the main component registered from JavaScript. This is used to schedule
-   * rendering of the component.
-   */
   override fun getMainComponentName(): String = "main"
 
   /**

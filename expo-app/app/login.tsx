@@ -26,11 +26,25 @@ export default function LoginScreen() {
   const [rememberFullCreds, setRememberFullCreds] = useState(false);
   const [captcha, setCaptcha] = useState("");
   const [captchaImg, setCaptchaImg] = useState<string | null>(null);
+  const [captchaLoading, setCaptchaLoading] = useState(false);
   const [captchaFailed, setCaptchaFailed] = useState(false);
   const [logging, setLogging] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const preparedRef = useRef("");
   const autoTriedRef = useRef(false);
+
+  const resumePendingOperationIfAny = useCallback(async () => {
+    const pendingOp = await scheduler.getPendingBackgroundOperation();
+    if (!pendingOp) return;
+    await scheduler.clearPendingBackgroundOperation();
+    if (Date.now() - pendingOp.timestamp > 30 * 60 * 1000) return;
+    await scheduler.flushCookies();
+    toast.show(t.login.resumingPending, "info");
+    const perms = await scheduler.getPermissionStatus();
+    if (perms.nativeModuleAvailable) {
+      void scheduler.triggerNativeBackgroundRun(pendingOp.mode);
+    }
+  }, [t.login.resumingPending, toast]);
 
   useFocusEffect(
     useCallback(() => {
@@ -56,14 +70,21 @@ export default function LoginScreen() {
     if (preparedRef.current === key) return;
     preparedRef.current = key;
     (async () => {
+      setCaptchaLoading(true);
+      setCaptchaFailed(false);
       const [saved, schedCfg] = await Promise.all([credentials.get(), scheduler.getConfig()]);
       const r = await erp.prepareLogin(
         saved?.username ?? username,
         saved?.password ?? password,
       );
-      if (!r.ok) return;
+      if (!r.ok) {
+        setCaptchaLoading(false);
+        return;
+      }
       if (!r.hasLoginForm) {
+        setCaptchaLoading(false);
         toast.show(t.login.alreadyIn, "success");
+        await resumePendingOperationIfAny();
         router.replace("/dayend");
         return;
       }
@@ -74,10 +95,12 @@ export default function LoginScreen() {
 
       let img = r.captcha;
       for (let i = 0; !img && i < 2; i++) img = await erp.getCaptcha();
+      setCaptchaLoading(false);
       if (img) {
         setCaptchaImg(img);
         setCaptchaFailed(false);
       } else {
+        setCaptchaImg(null);
         setCaptchaFailed(true);
       }
 
@@ -87,6 +110,7 @@ export default function LoginScreen() {
         saved?.remember &&
         saved.username.trim() &&
         saved.password &&
+        img &&
         r.hiddenCaptcha
       ) {
         autoTriedRef.current = true;
@@ -96,6 +120,7 @@ export default function LoginScreen() {
         setLogging(false);
         if (autoRes.ok) {
           toast.show(t.login.success, "success");
+          await resumePendingOperationIfAny();
           router.replace("/dayend");
         } else {
           setLoginError(describeErpError(autoRes.error, t));
@@ -131,8 +156,10 @@ export default function LoginScreen() {
   const onRefreshCaptcha = async () => {
     setCaptcha("");
     setCaptchaImg(null);
+    setCaptchaLoading(true);
     setCaptchaFailed(false);
     const c = (await erp.refreshCaptcha()) ?? (await erp.getCaptcha());
+    setCaptchaLoading(false);
     if (c) {
       setCaptchaImg(c);
       await syncRefreshedHiddenCaptcha();
@@ -144,6 +171,10 @@ export default function LoginScreen() {
   const onLogin = async () => {
     if (!username.trim() || !password || !captcha.trim()) {
       toast.show(t.errors.invalidCredentials, "error");
+      return;
+    }
+    if (captchaLoading) {
+      toast.show(t.errors.captchaLoading, "info");
       return;
     }
     setLogging(true);
@@ -162,13 +193,17 @@ export default function LoginScreen() {
         await credentials.remove();
       }
       toast.show(t.login.success, "success");
+      await resumePendingOperationIfAny();
       router.replace("/dayend");
     } else {
       setLoginError(describeErpError(r.error, t));
       setCaptcha("");
+      setCaptchaLoading(true);
       const c = (await erp.refreshCaptcha()) ?? (await erp.getCaptcha());
+      setCaptchaLoading(false);
       if (c) {
         setCaptchaImg(c);
+        setCaptchaFailed(false);
         await syncRefreshedHiddenCaptcha();
       } else {
         setCaptchaImg(null);
@@ -306,7 +341,11 @@ export default function LoginScreen() {
                 />
               ) : (
                 <Text style={styles.captchaLoading} testID="captcha-status-text">
-                  {captchaFailed ? t.login.captchaFailed : t.common.loading}
+                  {captchaLoading
+                    ? t.login.captchaLoading
+                    : captchaFailed
+                      ? t.login.captchaFailed
+                      : t.common.loading}
                 </Text>
               )}
             </View>
@@ -331,7 +370,7 @@ export default function LoginScreen() {
             label={logging ? t.login.loggingIn : t.login.loginBtn}
             onPress={onLogin}
             loading={logging}
-            disabled={!username.trim() || !password || !captcha.trim() || !erp.pageReady}
+            disabled={!username.trim() || !password || !captcha.trim() || captchaLoading || !erp.pageReady}
             testID="login-submit-button"
           />
           <PrimaryButton

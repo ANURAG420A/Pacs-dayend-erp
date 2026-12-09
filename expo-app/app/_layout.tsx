@@ -33,6 +33,10 @@ function SchedulerAlertHost() {
 
   useEffect(() => {
     const checkPending = async () => {
+      const route = await scheduler.consumeInitialNotificationRoute();
+      if (route === "/login" || route === "/dayend" || route === "/settings") {
+        router.replace(route);
+      }
       const pending = await scheduler.consumePendingAlert();
       if (pending) {
         setUrgentAlert(pending);
@@ -59,13 +63,20 @@ function SchedulerAlertHost() {
       }
     });
     return () => sub.remove();
-  }, []);
+  }, [router]);
 
   return (
     <SchedulerAlertModal
       alert={urgentAlert}
       onDismiss={() => setUrgentAlert(null)}
-      onOpenDayEnd={() => router.replace("/dayend")}
+      onOpenDayEnd={() => {
+        const target = urgentAlert?.targetRoute;
+        if (target === "/login" || target === "/settings") {
+          router.replace(target);
+        } else {
+          router.replace("/dayend");
+        }
+      }}
     />
   );
 }

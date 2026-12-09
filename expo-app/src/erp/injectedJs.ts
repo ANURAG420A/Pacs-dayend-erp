@@ -28,22 +28,59 @@ return true;
 })()`;
 }
 
-export function jsCaptchaDataUrl(selector: string): string {
+export function jsCheckCaptchaReady(imgSel: string, hiddenSel?: string): string {
+  return `(function(){${PRELUDE}
+var domReady=document.readyState==='complete';
+var img=__q(${JSON.stringify(imgSel)});
+var src=img?(img.currentSrc||img.src||''):'';
+var srcValid=!!(src&&src!=='about:blank'&&src.indexOf('data:image/svg')!==0);
+var complete=!!(img&&img.complete);
+var nw=img?(img.naturalWidth||0):0;
+var hiddenEl=${hiddenSel ? `__q(${JSON.stringify(hiddenSel)})` : "null"};
+var hiddenSynced=!hiddenEl||!!((hiddenEl.value||'').trim());
+var ready=!!(domReady&&img&&complete&&nw>0&&srcValid);
+var reason=!domReady?'dom_loading':!img?'captcha_img_missing':!srcValid?'captcha_src_invalid':(!complete||nw<=0)?'captcha_loading':'';
+return JSON.stringify({ready:ready,complete:complete,naturalWidth:nw,srcValid:srcValid,domReady:domReady,hiddenSynced:hiddenSynced,reason:reason});
+})()`;
+}
+
+export function jsCaptchaDataUrl(selector: string, hiddenSel?: string): string {
   return `(function(){return new Promise(function(res){
-var end=Date.now()+12000;
+var end=Date.now()+14000;
+var toDataUrlViaFetch=function(src){
+  try{
+    fetch(src,{credentials:'include',cache:'no-store'}).then(function(r){
+      if(!r.ok)throw new Error('http_'+r.status);
+      return r.blob();
+    }).then(function(b){
+      if(!b||!b.size||b.type.indexOf('svg')>=0){res(null);return;}
+      var fr=new FileReader();
+      fr.onloadend=function(){res(typeof fr.result==='string'?fr.result:null);};
+      fr.onerror=function(){res(null);};
+      fr.readAsDataURL(b);
+    }).catch(function(){res(null);});
+  }catch(e){res(null);}
+};
 var tick=function(){
+  if(document.readyState!=='complete'){
+    if(Date.now()>end){res(null);return;}
+    setTimeout(tick,200);return;
+  }
   var img=document.querySelector(${JSON.stringify(selector)});
-  if(img&&img.complete&&img.naturalWidth>0){
+  var s=img?(img.currentSrc||img.src||''):'';
+  var srcValid=!!(s&&s!=='about:blank'&&s.indexOf('data:image/svg')!==0);
+  if(img&&srcValid&&img.complete&&img.naturalWidth>0){
+    ${hiddenSel ? `var hc=document.querySelector(${JSON.stringify(hiddenSel)}); if(hc&&!(hc.value||'').trim()&&Date.now()<end-2500){setTimeout(tick,200);return;}` : ""}
     try{
       var c=document.createElement('canvas');
       c.width=img.naturalWidth;c.height=img.naturalHeight;
       var ctx=c.getContext('2d');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,c.width,c.height);
       ctx.drawImage(img,0,0);
-      res(c.toDataURL('image/png'));return;
-    }catch(e){
-      var s=img.currentSrc||img.src||'';
-      res(s.indexOf('data:image/svg')===0?null:(s||null));return;
-    }
+      var out=c.toDataURL('image/png');
+      if(out&&out.length>64){res(out);return;}
+    }catch(e){}
+    if(s.indexOf('data:image/')===0){res(s);return;}
+    toDataUrlViaFetch(s);return;
   }
   if(Date.now()>end){res(null);return;}
   setTimeout(tick,250);
@@ -52,19 +89,28 @@ tick();
 });})()`;
 }
 
-export function jsRefreshCaptcha(imgSel: string, btnSel: string): string {
+export function jsRefreshCaptcha(imgSel: string, btnSel: string, hiddenSel?: string): string {
   return `(function(){${PRELUDE}return new Promise(function(res){
 var img=__q(${JSON.stringify(imgSel)});
-var old=img?img.src:'';var loaded=false;
-if(img)img.addEventListener('load',function(){loaded=true;},{once:true});
+var old=img?(img.currentSrc||img.src||''):'';
+var oldHidden=${hiddenSel ? `((__q(${JSON.stringify(hiddenSel)})||{}).value||'').trim()` : "''"};
+var loaded=false;
+var onLoad=function(){loaded=true;};
+if(img)img.addEventListener('load',onLoad,{once:true});
 var els=__qa(${JSON.stringify(btnSel)});
 if(!els.length){res(false);return;}
 ${pickVisible("btn")}
 btn.click();
-var end=Date.now()+8000;
+var clickedAt=Date.now();
+var end=clickedAt+10000;
 var tick=function(){
   var cur=__q(${JSON.stringify(imgSel)});
-  if(cur&&cur.complete&&cur.naturalWidth>0&&(cur!==img||cur.src!==old||loaded)){res(true);return;}
+  var curSrc=cur?(cur.currentSrc||cur.src||''):'';
+  var srcValid=!!(curSrc&&curSrc!=='about:blank'&&curSrc.indexOf('data:image/svg')!==0);
+  var curHidden=${hiddenSel ? `((__q(${JSON.stringify(hiddenSel)})||{}).value||'').trim()` : "''"};
+  var changed=!!(cur!==img||curSrc!==old||loaded||(oldHidden&&curHidden&&curHidden!==oldHidden));
+  var settled=Date.now()-clickedAt>=250;
+  if(cur&&srcValid&&cur.complete&&cur.naturalWidth>0&&changed&&settled){res(true);return;}
   if(Date.now()>end){res(false);return;}
   setTimeout(tick,200);
 };
@@ -210,5 +256,87 @@ export function jsReadHiddenCaptcha(selector: string): string {
 var el=__q(${JSON.stringify(selector)});
 if(!el)return '';
 return (el.value||'').trim();
+})()`;
+}
+
+export function jsInspectErpSession(imgSel: string, hiddenSel: string): string {
+  return `(function(){${PRELUDE}${STATE_FNS}
+var href=(window.location&&window.location.href)?String(window.location.href):'';
+var pathname=(window.location&&window.location.pathname)?String(window.location.pathname):'';
+var search=(window.location&&window.location.search)?String(window.location.search):'';
+var idle=__idle();
+var signOut=__q('a[href="/Account/signout"]');
+var hasForm=__loginForm();
+var loginBtn=__q('button[value="Login"]');
+var img=__q(${JSON.stringify(imgSel)});
+var imgSrc=img?(img.currentSrc||img.src||''):'';
+var srcValid=!!(imgSrc&&imgSrc!=='about:blank'&&imgSrc.indexOf('data:image/svg')!==0);
+var captchaReady=!!(img&&img.complete&&(img.naturalWidth||0)>0&&srcValid);
+var hc=__q(${JSON.stringify(hiddenSel)});
+var hiddenCaptcha=hc?(hc.value||'').trim():'';
+var e=__q('.error-msg');
+var err=(e&&__v(e))?__txt(e):'';
+var sw=__q('.sweet-alert.visible, .swal2-popup');
+var swVis=!!(sw&&__v(sw));
+var swText=swVis?__txt(sw):'';
+var swConfirm=swVis?sw.querySelector('button.confirm, .swal2-confirm'):null;
+var multiLogin=/already\\s+logged\\s+in|active\\s+session|another\\s+(?:device|browser|session)|terminate\\s+existing|continue\\s+login/i.test(swText+' '+err);
+var fasEl=__q('li[id="2"]')||__q('li[accesskey="B"] a[name="FAS"]')||__q('a[name="FAS"]');
+var fasVisible=!!(fasEl&&__v(fasEl));
+var deMenu=__q('li.wf-20040 a, li[id="20040"] a')||__q('a[href*="/FAS/DayEndDetails/DayEndDetails"]');
+var dayEndMenuVisible=!!(deMenu&&__v(deMenu));
+var dayEndPageVisible=!!(__q('input[name="DayEndDate"], #DayEndDate')&&__q('#txtcashOB'));
+var bodyTxt=((document.body&&document.body.innerText)||'').slice(0,1200);
+var serverDown=/server\\s+error\\s+in\\s+\\x27\\/\\x27\\s+application|service\\s+unavailable|502\\s+bad\\s+gateway|503\\s+service|504\\s+gateway|runtime\\s+error/i.test(document.title+' '+bodyTxt);
+var online=(typeof navigator!=='undefined'&&navigator.onLine===false)?false:true;
+var isLoginUrl=/returnurl=|\\/account\\/login/i.test(pathname+search);
+var loggedIn=!!signOut&&!hasForm;
+var state='homepage_loading';
+if(!online){state='network_unavailable';}
+else if(serverDown){state='server_unavailable';}
+else if(multiLogin){state='multiple_login_confirm';}
+else if(err&&/invalid\\s+username|invalid\\s+password|incorrect\\s+password|wrong\\s+password|locked|blocked/i.test(err)){state='invalid_credentials';}
+else if(loggedIn&&fasVisible){state='dashboard_available';}
+else if(loggedIn){state='active_session';}
+else if(hasForm&&!captchaReady&&idle.ready){state='captcha_loading';}
+else if(hasForm){state='login_form';}
+else if(isLoginUrl&&idle.ready){state='session_expired';}
+else if(idle.ready&&!idle.loader){state='homepage_loading';}
+return JSON.stringify({
+  state:state,
+  href:href,
+  pathname:pathname,
+  online:online,
+  ready:idle.ready,
+  loaderActive:!!(idle.jq||idle.net||idle.loader),
+  loggedIn:loggedIn,
+  hasForm:hasForm,
+  hasLoginBtn:!!(loginBtn&&__v(loginBtn)),
+  captchaReady:captchaReady,
+  captchaComplete:!!(img&&img.complete),
+  captchaWidth:img?(img.naturalWidth||0):0,
+  hiddenCaptcha:hiddenCaptcha,
+  fasVisible:fasVisible,
+  dayEndMenuVisible:dayEndMenuVisible,
+  dayEndPageVisible:dayEndPageVisible,
+  multiLoginPrompt:multiLogin,
+  swConfirmText:swConfirm?__txt(swConfirm):'',
+  error:err,
+  alerts:(window.__erpAlerts||[]).slice()
+});
+})()`;
+}
+
+export function jsConfirmMultipleLoginIfPrompted(): string {
+  return `(function(){${PRELUDE}${STATE_FNS}
+var sw=__q('.sweet-alert.visible, .swal2-popup');
+if(sw&&__v(sw)){
+  var txt=__txt(sw);
+  if(/already\\s+logged\\s+in|active\\s+session|another\\s+(?:device|browser|session)|terminate\\s+existing|continue\\s+login/i.test(txt)){
+    var btn=sw.querySelector('button.confirm, .swal2-confirm');
+    if(btn&&__v(btn)){btn.click();return JSON.stringify({confirmed:true,text:txt});}
+  }
+}
+return JSON.stringify({confirmed:false});
 })()`;
 }

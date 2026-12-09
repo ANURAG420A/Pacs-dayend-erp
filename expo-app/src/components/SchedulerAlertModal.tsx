@@ -37,8 +37,13 @@ export function SchedulerAlertModal({
 
   if (!alert) return null;
 
-  const isWarning = alert.kind === "pending" || alert.kind === "uncertain";
+  const isWarning =
+    alert.kind === "pending" ||
+    alert.kind === "uncertain" ||
+    alert.kind === "captcha" ||
+    alert.kind === "login";
   const isError = alert.kind === "failed";
+  const isAuthAttention = alert.kind === "captcha" || alert.kind === "login" || alert.targetRoute === "/login";
   const accentColor = isError
     ? colors.error
     : isWarning
@@ -46,9 +51,11 @@ export function SchedulerAlertModal({
       : colors.success;
   const iconName = isError
     ? "alert-circle"
-    : isWarning
-      ? "notifications"
-      : "checkmark-circle";
+    : isAuthAttention
+      ? "key"
+      : isWarning
+        ? "notifications"
+        : "checkmark-circle";
 
   const handleClose = () => {
     stopUrgentVibration();
@@ -88,7 +95,9 @@ export function SchedulerAlertModal({
                   { backgroundColor: colors.brandPrimary, opacity: pressed ? 0.85 : 1 },
                 ]}
               >
-                <Text style={styles.primaryText}>{t.scheduler.openDayEndBtn}</Text>
+                <Text style={styles.primaryText}>
+                  {isAuthAttention ? t.scheduler.loginNowBtn : t.scheduler.openDayEndBtn}
+                </Text>
               </Pressable>
             ) : null}
 

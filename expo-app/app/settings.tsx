@@ -13,9 +13,13 @@ import { describeErpError } from "@/src/erp/errorMap";
 import { credentials } from "@/src/utils/credentials";
 import {
   DEFAULT_SCHEDULER_CONFIG,
+  computeNextAlarmTimestamp,
   formatTime12h,
+  getOemBatteryGuidance,
   scheduler,
+  type BackgroundDiagnosticsSnapshot,
   type LastScheduledRun,
+  type NativeServiceRunMode,
   type SchedulerConfig,
   type SchedulerJobMode,
   type SchedulerPermissionStatus,
@@ -38,13 +42,32 @@ export default function SettingsScreen() {
   const [perms, setPerms] = useState<SchedulerPermissionStatus>({
     nativeModuleAvailable: false,
     notificationsGranted: false,
+    lockScreenNotificationsAvailable: false,
     exactAlarmGranted: false,
     batteryOptimizationIgnored: false,
+    backgroundRestricted: false,
+    overlayGranted: false,
+    manufacturer: "Android",
+    androidSdk: 0,
+  });
+  const [diagnostics, setDiagnostics] = useState<BackgroundDiagnosticsSnapshot>({
+    erpSessionStatus: "unknown",
+    captchaStatus: "idle",
+    serviceStatus: "idle",
+    lastError: null,
+    lastUpdatedAt: null,
+    lastDailyCheck: null,
+    lastAutoDayEnd: null,
+    nextDailyCheckAt: null,
+    nextAutoDayEndAt: null,
+    pendingOperation: null,
+    lastDiagnosticResult: null,
   });
   const [lastRun, setLastRun] = useState<LastScheduledRun | null>(null);
   const [pickerTarget, setPickerTarget] = useState<"check" | "auto" | null>(null);
   const [testAlert, setTestAlert] = useState<UrgentAlertPayload | null>(null);
   const [runningTest, setRunningTest] = useState(false);
+  const [runningDiag, setRunningDiag] = useState<string | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -55,14 +78,17 @@ export default function SettingsScreen() {
   }, []);
 
   const loadSchedulerState = useCallback(async () => {
-    const [cfg, p, lr] = await Promise.all([
+    const [cfg, p, lr, diag] = await Promise.all([
       scheduler.getConfig(),
       scheduler.getPermissionStatus(),
       scheduler.getLastRunState(),
+      scheduler.getBackgroundDiagnostics(),
     ]);
+    if (!mountedRef.current) return;
     setSchedConfig(cfg);
     setPerms(p);
     setLastRun(lr);
+    setDiagnostics(diag);
   }, []);
 
   useEffect(() => {
@@ -278,11 +304,119 @@ export default function SettingsScreen() {
 
   const onTestAutoNow = () => runTestAction("test_dayend");
 
+  const recordDiagOutcome = async (kind: string, ok: boolean, message: string) => {
+    await scheduler.updateSessionDiagnostics({
+      lastDiagnosticResult: { kind, ok, message, timestamp: Date.now() },
+      lastError: ok ? null : message,
+    });
+    if (mountedRef.current) {
+      await loadSchedulerState();
+      toast.show(message, ok ? "success" : "error");
+    }
+  };
+
+  const onTestNotification = async () => {
+    setRunningDiag("notification");
+    try {
+      if (perms.nativeModuleAvailable) {
+        const sent = await scheduler.sendTestNotification();
+        await recordDiagOutcome(
+          "notification",
+          sent,
+          sent
+            ? "Test notification posted (lock-screen safe)."
+            : "Could not post notification. Check notification permission.",
+        );
+      } else {
+        setTestAlert({
+          kind: "info",
+          title: "PACS Day End Test Notification",
+          body: "In-app alert preview works cleanly.",
+          vibrate: true,
+          timestamp: Date.now(),
+        });
+        await recordDiagOutcome("notification", true, "In-app test alert displayed.");
+      }
+    } finally {
+      if (mountedRef.current) setRunningDiag(null);
+    }
+  };
+
+  const onTestBackgroundService = async () => {
+    setRunningDiag("service");
+    try {
+      if (!perms.nativeModuleAvailable) {
+        await recordDiagOutcome(
+          "service",
+          false,
+          "Native Android service requires installed Android APK build.",
+        );
+        return;
+      }
+      const beforeTs = (await scheduler.getLastRunState())?.timestamp ?? 0;
+      const started = await scheduler.triggerNativeBackgroundRun("diag_service" as NativeServiceRunMode);
+      if (!started) {
+        await recordDiagOutcome("service", false, "Failed to start foreground background service.");
+        return;
+      }
+      const deadline = Date.now() + 15_000;
+      let finishedDiag = false;
+      while (mountedRef.current && Date.now() < deadline) {
+        await new Promise<void>((r) => setTimeout(r, 800));
+        const latest = await scheduler.getLastRunState();
+        if (latest && latest.timestamp > beforeTs) {
+          finishedDiag = true;
+          await recordDiagOutcome("service", true, latest.message || "Background service verified.");
+          break;
+        }
+      }
+      if (!finishedDiag) {
+        await recordDiagOutcome("service", false, "Background service diagnostic timed out.");
+      }
+    } finally {
+      if (mountedRef.current) setRunningDiag(null);
+    }
+  };
+
+  const onTestErpSession = async () => {
+    setRunningDiag("session");
+    try {
+      const res = await erp.testErpSessionNonDestructive();
+      await recordDiagOutcome("session", res.ok, res.message);
+    } finally {
+      if (mountedRef.current) setRunningDiag(null);
+    }
+  };
+
+  const onTestCaptchaLoading = async () => {
+    setRunningDiag("captcha");
+    try {
+      const res = await erp.testCaptchaLoadingNonDestructive();
+      await recordDiagOutcome("captcha", res.ok, res.message);
+    } finally {
+      if (mountedRef.current) setRunningDiag(null);
+    }
+  };
+
   const onClearSession = async () => {
     await erp.clearSession();
     toast.show(t.settings.cleared, "info");
     router.replace("/login");
   };
+
+  const oemGuidance = getOemBatteryGuidance(perms.manufacturer);
+  const nextCheckText = schedConfig.checkEnabled
+    ? new Date(
+        diagnostics.nextDailyCheckAt ||
+          computeNextAlarmTimestamp(schedConfig.checkHour, schedConfig.checkMinute),
+      ).toLocaleString()
+    : t.scheduler.diagNotScheduled;
+  const nextAutoText = schedConfig.autoEnabled
+    ? new Date(
+        diagnostics.nextAutoDayEndAt ||
+          computeNextAlarmTimestamp(schedConfig.autoHour, schedConfig.autoMinute),
+      ).toLocaleString()
+    : t.scheduler.diagNotScheduled;
 
   return (
     <View style={styles.screen}>
@@ -478,6 +612,51 @@ export default function SettingsScreen() {
           </View>
 
           <View style={styles.permRow}>
+            <Text style={styles.permLabel}>{t.scheduler.permLockScreen}</Text>
+            <Pressable
+              onPress={() => void scheduler.openAppSettings()}
+              style={[
+                styles.permBtn,
+                perms.lockScreenNotificationsAvailable ? styles.permBtnOk : styles.permBtnWarn,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.permBtnText,
+                  {
+                    color: perms.lockScreenNotificationsAvailable ? colors.success : colors.warning,
+                  },
+                ]}
+              >
+                {perms.lockScreenNotificationsAvailable
+                  ? t.scheduler.permGranted
+                  : t.scheduler.permMissing}
+              </Text>
+            </Pressable>
+          </View>
+
+          <View style={styles.permRow}>
+            <Text style={styles.permLabel}>{t.scheduler.permOverlay}</Text>
+            <Pressable
+              testID="settings-overlay-perm-btn"
+              onPress={() => void scheduler.openOverlaySettings()}
+              style={[
+                styles.permBtn,
+                perms.overlayGranted ? styles.permBtnOk : styles.permBtnWarn,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.permBtnText,
+                  { color: perms.overlayGranted ? colors.success : colors.warning },
+                ]}
+              >
+                {perms.overlayGranted ? t.scheduler.permGranted : t.scheduler.grantBtn}
+              </Text>
+            </Pressable>
+          </View>
+
+          <View style={styles.permRow}>
             <Text style={styles.permLabel}>{t.scheduler.permExactAlarm}</Text>
             <Pressable
               onPress={() => void scheduler.openExactAlarmSettings()}
@@ -517,14 +696,48 @@ export default function SettingsScreen() {
             </Pressable>
           </View>
 
-          <Text style={styles.hint}>{t.scheduler.oemNote}</Text>
+          <View style={styles.permRow}>
+            <Text style={styles.permLabel}>{t.scheduler.permBgRestricted}</Text>
+            <Pressable
+              onPress={() => void scheduler.openAutostartOrBatterySettings()}
+              style={[
+                styles.permBtn,
+                !perms.backgroundRestricted ? styles.permBtnOk : styles.permBtnWarn,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.permBtnText,
+                  { color: !perms.backgroundRestricted ? colors.success : colors.warning },
+                ]}
+              >
+                {perms.backgroundRestricted
+                  ? t.scheduler.permRestrictedYes
+                  : t.scheduler.permRestrictedNo}
+              </Text>
+            </Pressable>
+          </View>
+
+          <View style={styles.oemCard}>
+            <Text style={styles.lastRunTitle}>{oemGuidance.vendor}</Text>
+            <Text style={styles.hint}>{lang === "hi" ? oemGuidance.stepsHi : oemGuidance.stepsEn}</Text>
+          </View>
+
           {perms.nativeModuleAvailable ? (
-            <PrimaryButton
-              label={t.scheduler.openAppSettings}
-              onPress={() => void scheduler.openAppSettings()}
-              variant="outline"
-              testID="settings-open-app-settings-btn"
-            />
+            <View style={styles.testActions}>
+              <PrimaryButton
+                label={t.scheduler.openOemSettings}
+                onPress={() => void scheduler.openAutostartOrBatterySettings()}
+                variant="outline"
+                testID="settings-open-oem-settings-btn"
+              />
+              <PrimaryButton
+                label={t.scheduler.openAppSettings}
+                onPress={() => void scheduler.openAppSettings()}
+                variant="outline"
+                testID="settings-open-app-settings-btn"
+              />
+            </View>
           ) : null}
 
           <View style={styles.divider} />
@@ -583,6 +796,146 @@ export default function SettingsScreen() {
             ) : (
               <Text style={styles.hint}>{t.scheduler.noRunsYet}</Text>
             )}
+          </View>
+        </Card>
+
+        <Card testID="settings-diagnostics-card">
+          <Text style={styles.sectionTitle}>{t.scheduler.diagTitle}</Text>
+          <Text style={styles.hint}>{t.scheduler.diagSubtitle}</Text>
+
+          <View style={styles.diagGrid}>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.diagDevice}</Text>
+              <Text style={styles.diagVal}>{oemGuidance.vendor}</Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.permNotifications}</Text>
+              <Text style={styles.diagVal}>
+                {perms.notificationsGranted ? t.scheduler.permGranted : t.scheduler.permMissing}
+              </Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.permLockScreen}</Text>
+              <Text style={styles.diagVal}>
+                {perms.lockScreenNotificationsAvailable
+                  ? t.scheduler.permGranted
+                  : t.scheduler.permMissing}
+              </Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.permOverlay}</Text>
+              <Text style={styles.diagVal}>
+                {perms.overlayGranted ? t.scheduler.permGranted : t.scheduler.permMissing}
+              </Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.permBattery}</Text>
+              <Text style={styles.diagVal}>
+                {perms.batteryOptimizationIgnored ? t.scheduler.permGranted : t.scheduler.permMissing}
+              </Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.permExactAlarm}</Text>
+              <Text style={styles.diagVal}>
+                {perms.exactAlarmGranted ? t.scheduler.permGranted : t.scheduler.permMissing}
+              </Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.diagSessionStatus}</Text>
+              <Text style={styles.diagVal}>
+                {diagnostics.erpSessionStatus !== "unknown"
+                  ? diagnostics.erpSessionStatus
+                  : erp.erpSessionState}
+              </Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.diagCaptchaStatus}</Text>
+              <Text style={styles.diagVal}>
+                {diagnostics.captchaStatus !== "idle"
+                  ? diagnostics.captchaStatus
+                  : erp.captchaStatus}
+              </Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.diagServiceStatus}</Text>
+              <Text style={styles.diagVal}>{diagnostics.serviceStatus}</Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.diagLastDailyCheck}</Text>
+              <Text style={styles.diagVal}>
+                {diagnostics.lastDailyCheck
+                  ? `${diagnostics.lastDailyCheck.outcome} (${new Date(diagnostics.lastDailyCheck.timestamp).toLocaleTimeString()})`
+                  : t.scheduler.diagNone}
+              </Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.diagLastAutoDayEnd}</Text>
+              <Text style={styles.diagVal}>
+                {diagnostics.lastAutoDayEnd
+                  ? `${diagnostics.lastAutoDayEnd.outcome} (${new Date(diagnostics.lastAutoDayEnd.timestamp).toLocaleTimeString()})`
+                  : t.scheduler.diagNone}
+              </Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.diagNextCheck}</Text>
+              <Text style={styles.diagVal}>{nextCheckText}</Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.diagNextAuto}</Text>
+              <Text style={styles.diagVal}>{nextAutoText}</Text>
+            </View>
+            <View style={styles.diagRow}>
+              <Text style={styles.diagKey}>{t.scheduler.diagLastError}</Text>
+              <Text style={[styles.diagVal, diagnostics.lastError ? { color: colors.error } : null]}>
+                {diagnostics.lastError || t.scheduler.diagNone}
+              </Text>
+            </View>
+          </View>
+
+          {diagnostics.lastDiagnosticResult ? (
+            <Banner
+              kind={diagnostics.lastDiagnosticResult.ok ? "info" : "warning"}
+              text={diagnostics.lastDiagnosticResult.message}
+              testID="settings-diag-result-banner"
+            />
+          ) : null}
+
+          <View style={styles.testActions}>
+            <PrimaryButton
+              label={t.scheduler.diagTestNotification}
+              onPress={() => void onTestNotification()}
+              loading={runningDiag === "notification"}
+              variant="outline"
+              testID="diag-test-notification-btn"
+            />
+            <PrimaryButton
+              label={t.scheduler.diagTestService}
+              onPress={() => void onTestBackgroundService()}
+              loading={runningDiag === "service"}
+              variant="outline"
+              testID="diag-test-service-btn"
+            />
+            <PrimaryButton
+              label={t.scheduler.diagTestSession}
+              onPress={() => void onTestErpSession()}
+              loading={runningDiag === "session"}
+              variant="outline"
+              testID="diag-test-session-btn"
+            />
+            <PrimaryButton
+              label={t.scheduler.diagTestCaptcha}
+              onPress={() => void onTestCaptchaLoading()}
+              loading={runningDiag === "captcha"}
+              variant="outline"
+              testID="diag-test-captcha-btn"
+            />
+            <PrimaryButton
+              label={t.scheduler.diagTestReadiness}
+              onPress={() => void onTestAutoNow()}
+              loading={runningTest}
+              variant="outline"
+              testID="diag-test-readiness-btn"
+            />
           </View>
         </Card>
 
@@ -839,5 +1192,40 @@ const useStyles = makeStyles((c) => ({
     color: c.onSurface,
     fontSize: 14,
     fontWeight: "600",
+  },
+  oemCard: {
+    padding: 10,
+    borderRadius: 10,
+    backgroundColor: c.surfaceTertiary,
+    borderWidth: 1,
+    borderColor: c.border,
+    gap: 4,
+  },
+  diagGrid: {
+    gap: 6,
+    padding: 10,
+    borderRadius: 12,
+    backgroundColor: c.surfaceTertiary,
+    borderWidth: 1,
+    borderColor: c.border,
+  },
+  diagRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  diagKey: {
+    color: c.muted,
+    fontSize: 12,
+    fontWeight: "600",
+    flex: 1,
+  },
+  diagVal: {
+    color: c.onSurface,
+    fontSize: 12,
+    fontWeight: "700",
+    textAlign: "right",
+    flexShrink: 1,
   },
 }));

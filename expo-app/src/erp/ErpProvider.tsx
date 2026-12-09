@@ -54,11 +54,14 @@ import {
   type Watch,
 } from "./replies";
 import type {
+  CaptchaReadiness,
+  CaptchaStatus,
   ConnectionStatus,
   DayEndData,
   DayEndExecutionResult,
   DayEndStatus,
   ErpEvalResult,
+  ErpSessionState,
   ExecutionPhase,
   RawExtractedDayEnd,
 } from "./types";
@@ -80,6 +83,8 @@ export type ErpContextValue = {
   sessionExpired: boolean;
   dayEndStatus: DayEndStatus;
   connectionStatus: ConnectionStatus;
+  erpSessionState: ErpSessionState;
+  captchaStatus: CaptchaStatus;
   dayEndData: DayEndData | null;
   lastError: string | null;
   lastExecutionResult: DayEndExecutionResult | null;
@@ -91,15 +96,40 @@ export type ErpContextValue = {
   reload: () => void;
   clearSession: () => Promise<void>;
   goLogin: () => Promise<void>;
+  inspectSessionState: () => Promise<{
+    state: ErpSessionState;
+    loggedIn: boolean;
+    hasForm: boolean;
+    captchaReady: boolean;
+    hiddenCaptcha: string | null;
+    error: string | null;
+  }>;
   prepareLogin: (
     username: string,
     password: string,
-  ) => Promise<{ ok: boolean; hasLoginForm: boolean; captcha: string | null; hiddenCaptcha: string | null }>;
+  ) => Promise<{
+    ok: boolean;
+    hasLoginForm: boolean;
+    captcha: string | null;
+    hiddenCaptcha: string | null;
+    captchaStatus?: CaptchaStatus;
+    sessionState?: ErpSessionState;
+  }>;
   login: (u: string, p: string, captcha: string) => Promise<ErpEvalResult>;
   autoLoginWithCaptcha: (u: string, p: string) => Promise<ErpEvalResult>;
   refreshCaptcha: () => Promise<string | null>;
   getCaptcha: () => Promise<string | null>;
   getHiddenCaptcha: () => Promise<string | null>;
+  testErpSessionNonDestructive: () => Promise<{
+    ok: boolean;
+    sessionState: ErpSessionState;
+    message: string;
+  }>;
+  testCaptchaLoadingNonDestructive: () => Promise<{
+    ok: boolean;
+    captchaStatus: CaptchaStatus;
+    message: string;
+  }>;
   navigateAndLoadDayEnd: () => Promise<{ ok: boolean; data?: DayEndData; error?: string }>;
   refreshDayEndData: () => Promise<{ ok: boolean; data?: DayEndData; error?: string }>;
   executeDayEnd: (
@@ -146,11 +176,15 @@ export function ErpProvider({ children }: { children: ReactNode }) {
   const [pageUrl, setPageUrl] = useState<string>(LOGIN_URL);
   const [pageReady, setPageReady] = useState(false);
   const [netError, setNetError] = useState<string | null>(null);
+  const netErrorRef = useRef<string | null>(null);
+  const serverErrorRef = useRef<string | null>(null);
   const [showOriginal, setShowOriginalState] = useState(false);
   const [testMode, setTestModeState] = useState(false);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [dayEndStatus, setDayEndStatusState] = useState<DayEndStatus>("disconnected");
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("connecting");
+  const [erpSessionState, setErpSessionState] = useState<ErpSessionState>("homepage_loading");
+  const [captchaStatus, setCaptchaStatus] = useState<CaptchaStatus>("idle");
   const [dayEndData, setDayEndData] = useState<DayEndData | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
   const [lastExecutionResult, setLastExecutionResult] = useState<DayEndExecutionResult | null>(null);
@@ -162,6 +196,19 @@ export function ErpProvider({ children }: { children: ReactNode }) {
   const [websiteSeq, setWebsiteSeq] = useState(0);
   const [loadSeq, setLoadSeq] = useState(0);
   const loadSeqRef = useRef(0);
+
+  const syncSessionDiag = useCallback(
+    (nextSession: ErpSessionState, nextCaptcha?: CaptchaStatus, errorDetail?: string | null) => {
+      setErpSessionState(nextSession);
+      if (nextCaptcha !== undefined) setCaptchaStatus(nextCaptcha);
+      void scheduler.updateSessionDiagnostics({
+        erpSessionStatus: nextSession,
+        captchaStatus: nextCaptcha ?? captchaStatus,
+        lastError: errorDetail === undefined ? undefined : errorDetail,
+      });
+    },
+    [captchaStatus],
+  );
 
   const updateStatus = useCallback((next: DayEndStatus) => {
     statusRef.current = next;
@@ -301,16 +348,16 @@ export function ErpProvider({ children }: { children: ReactNode }) {
         flowActiveRef.current &&
         nav.url &&
         nav.url.startsWith(ERP_ORIGIN) &&
-        !nav.url.includes("/WorkFlow") &&
-        !nav.url.includes("/FAS")
+        /\/Account\/Login|ReturnUrl=/i.test(nav.url)
       ) {
         flowActiveRef.current = false;
         setSessionExpired(true);
         setConnectionStatus("session_expired");
         updateStatus("session_expired");
+        syncSessionDiag("session_expired", undefined, "ERP redirected to login");
       }
     },
-    [updateStatus],
+    [syncSessionDiag, updateStatus],
   );
 
   const handleLoadEnd = useCallback((e: any) => {
@@ -320,18 +367,41 @@ export function ErpProvider({ children }: { children: ReactNode }) {
       setPageUrl(url);
     }
     setPageReady(true);
+    netErrorRef.current = null;
+    serverErrorRef.current = null;
     setNetError(null);
     loadSeqRef.current += 1;
     setLoadSeq(loadSeqRef.current);
+    void scheduler.flushCookies();
   }, []);
 
-  const handleError = useCallback((e: any) => {
-    const desc = e?.nativeEvent?.description;
-    if (desc) {
-      setNetError(String(desc));
-      setConnectionStatus("failed");
-    }
-  }, []);
+  const handleError = useCallback(
+    (e: any) => {
+      const desc = e?.nativeEvent?.description;
+      if (desc) {
+        const msg = String(desc);
+        netErrorRef.current = msg;
+        setNetError(msg);
+        setConnectionStatus("failed");
+        syncSessionDiag("network_unavailable", undefined, msg);
+      }
+    },
+    [syncSessionDiag],
+  );
+
+  const handleHttpError = useCallback(
+    (e: any) => {
+      const code = Number(e?.nativeEvent?.statusCode ?? 0);
+      const url = String(e?.nativeEvent?.url ?? "");
+      if (code >= 500 && (!url || url.startsWith(ERP_ORIGIN))) {
+        const msg = `HTTP ${code}`;
+        serverErrorRef.current = msg;
+        setConnectionStatus("failed");
+        syncSessionDiag("server_unavailable", undefined, msg);
+      }
+    },
+    [syncSessionDiag],
+  );
 
   const handleRenderGone = useCallback(() => {
     webRef.current?.reload();
@@ -424,43 +494,211 @@ export function ErpProvider({ children }: { children: ReactNode }) {
     return { ok: true, username: uname };
   }, [evalJs]);
 
-  const getCaptcha = useCallback(async (): Promise<string | null> => {
-    const r = await evalJs(J.jsCaptchaDataUrl(SEL.captchaImg), 15000);
-    return r.ok && typeof r.result === "string" ? r.result : null;
-  }, [evalJs]);
-
   const getHiddenCaptcha = useCallback(async (): Promise<string | null> => {
     const r = await evalJs(J.jsReadHiddenCaptcha(SEL.hiddenCaptcha), 6000);
     const val = r.ok && typeof r.result === "string" ? r.result.trim() : "";
     return val || null;
   }, [evalJs]);
 
+  const inspectSessionState = useCallback(async () => {
+    if (netErrorRef.current) {
+      syncSessionDiag("network_unavailable", undefined, netErrorRef.current);
+      return {
+        state: "network_unavailable" as ErpSessionState,
+        loggedIn: false,
+        hasForm: false,
+        captchaReady: false,
+        hiddenCaptcha: null,
+        error: netErrorRef.current,
+      };
+    }
+    if (serverErrorRef.current) {
+      syncSessionDiag("server_unavailable", undefined, serverErrorRef.current);
+      return {
+        state: "server_unavailable" as ErpSessionState,
+        loggedIn: false,
+        hasForm: false,
+        captchaReady: false,
+        hiddenCaptcha: null,
+        error: serverErrorRef.current,
+      };
+    }
+
+    const raw = parseJson(
+      await evalJs(J.jsInspectErpSession(SEL.captchaImg, SEL.hiddenCaptcha), 8000),
+    );
+    if (!raw) {
+      syncSessionDiag("homepage_loading");
+      return {
+        state: "homepage_loading" as ErpSessionState,
+        loggedIn: false,
+        hasForm: false,
+        captchaReady: false,
+        hiddenCaptcha: null,
+        error: null,
+      };
+    }
+
+    const state = (raw.state || "homepage_loading") as ErpSessionState;
+    const captchaSt: CaptchaStatus = raw.hasForm
+      ? raw.captchaReady
+        ? "ready"
+        : "loading"
+      : raw.loggedIn
+        ? "not_required"
+        : "idle";
+    syncSessionDiag(state, captchaSt, raw.error ? String(raw.error) : null);
+
+    return {
+      state,
+      loggedIn: Boolean(raw.loggedIn),
+      hasForm: Boolean(raw.hasForm),
+      captchaReady: Boolean(raw.captchaReady),
+      hiddenCaptcha: raw.hiddenCaptcha ? String(raw.hiddenCaptcha).trim() : null,
+      error: raw.error ? String(raw.error) : null,
+    };
+  }, [evalJs, syncSessionDiag]);
+
+  const waitForCaptchaReady = useCallback(
+    async (timeoutMs = 10000): Promise<CaptchaReadiness> => {
+      setCaptchaStatus("loading");
+      const end = Date.now() + timeoutMs;
+      let last: CaptchaReadiness = {
+        ready: false,
+        complete: false,
+        naturalWidth: 0,
+        srcValid: false,
+        domReady: false,
+        hiddenSynced: false,
+        reason: "captcha_loading",
+      };
+      while (Date.now() < end) {
+        const parsed = parseJson(
+          await evalJs(J.jsCheckCaptchaReady(SEL.captchaImg, SEL.hiddenCaptcha), 5000),
+        );
+        if (parsed) {
+          last = {
+            ready: Boolean(parsed.ready),
+            complete: Boolean(parsed.complete),
+            naturalWidth: Number(parsed.naturalWidth ?? 0),
+            srcValid: Boolean(parsed.srcValid),
+            domReady: Boolean(parsed.domReady),
+            hiddenSynced: Boolean(parsed.hiddenSynced),
+            reason: parsed.reason ? String(parsed.reason) : undefined,
+          };
+          if (last.ready) {
+            setCaptchaStatus("ready");
+            return last;
+          }
+        }
+        await sleep(300);
+      }
+      setCaptchaStatus("failed");
+      return last;
+    },
+    [evalJs],
+  );
+
+  const getCaptcha = useCallback(async (): Promise<string | null> => {
+    setCaptchaStatus("loading");
+    const readiness = await waitForCaptchaReady(9000);
+    if (!readiness.ready) {
+      syncSessionDiag("captcha_loading", "failed", readiness.reason ?? "captcha_not_ready");
+      return null;
+    }
+    const r = await evalJs(J.jsCaptchaDataUrl(SEL.captchaImg, SEL.hiddenCaptcha), 15000);
+    const dataUrl = r.ok && typeof r.result === "string" ? r.result : null;
+    if (dataUrl) {
+      setCaptchaStatus("ready");
+      void scheduler.updateSessionDiagnostics({ erpSessionStatus: erpSessionState, captchaStatus: "ready" });
+    } else {
+      setCaptchaStatus("failed");
+      void scheduler.updateSessionDiagnostics({
+        erpSessionStatus: erpSessionState,
+        captchaStatus: "failed",
+        lastError: "captcha_extract_failed",
+      });
+    }
+    return dataUrl;
+  }, [erpSessionState, evalJs, syncSessionDiag, waitForCaptchaReady]);
+
   const prepareLogin = useCallback(
     async (username: string, password: string) => {
+      const inspected = await inspectSessionState();
+      if (inspected.state === "network_unavailable" || inspected.state === "server_unavailable") {
+        return {
+          ok: false as const,
+          hasLoginForm: false,
+          captcha: null,
+          hiddenCaptcha: null,
+          captchaStatus: "failed" as CaptchaStatus,
+          sessionState: inspected.state,
+        };
+      }
+      if (
+        (inspected.state === "dashboard_available" || inspected.state === "active_session") &&
+        inspected.loggedIn &&
+        !inspected.hasForm
+      ) {
+        return {
+          ok: true as const,
+          hasLoginForm: false,
+          captcha: null,
+          hiddenCaptcha: null,
+          captchaStatus: "not_required" as CaptchaStatus,
+          sessionState: inspected.state,
+        };
+      }
+
       const w = await waitForJs(
         "(function(){return !!document.querySelector('" + SEL.userName + "');})()",
         10000,
         500,
       );
       if (!w.ok) {
-        const st = parseJson(await evalJs(J.jsLoginState(), 8000));
-        if (st && st.ready && !st.form) {
-          return { ok: true as const, hasLoginForm: false, captcha: null, hiddenCaptcha: null };
+        const after = await inspectSessionState();
+        if (after.loggedIn && !after.hasForm) {
+          return {
+            ok: true as const,
+            hasLoginForm: false,
+            captcha: null,
+            hiddenCaptcha: null,
+            captchaStatus: "not_required" as CaptchaStatus,
+            sessionState: after.state,
+          };
         }
-        return { ok: false as const, hasLoginForm: false, captcha: null, hiddenCaptcha: null };
+        return {
+          ok: false as const,
+          hasLoginForm: false,
+          captcha: null,
+          hiddenCaptcha: null,
+          captchaStatus: "failed" as CaptchaStatus,
+          sessionState: after.state,
+        };
       }
       await waitIdle(10000);
       if (username) await evalJs(J.jsSetInput(SEL.userName, username));
       if (password) await evalJs(J.jsSetInput(SEL.password, password));
       await evalJs(J.jsSetInput(SEL.language, ENGLISH_LANG_VALUE));
-      const [captcha, hiddenCaptcha] = await Promise.all([getCaptcha(), getHiddenCaptcha()]);
-      return { ok: true as const, hasLoginForm: true, captcha, hiddenCaptcha };
+      const captcha = await getCaptcha();
+      const hiddenCaptcha = await getHiddenCaptcha();
+      const capState: CaptchaStatus = captcha ? "ready" : "failed";
+      syncSessionDiag(captcha ? "login_form" : "captcha_loading", capState);
+      return {
+        ok: true as const,
+        hasLoginForm: true,
+        captcha,
+        hiddenCaptcha,
+        captchaStatus: capState,
+        sessionState: (captcha ? "login_form" : "captcha_loading") as ErpSessionState,
+      };
     },
-    [evalJs, getCaptcha, getHiddenCaptcha, waitForJs, waitIdle],
+    [evalJs, getCaptcha, getHiddenCaptcha, inspectSessionState, syncSessionDiag, waitForJs, waitIdle],
   );
 
   const refreshCaptcha = useCallback(async (): Promise<string | null> => {
-    await evalJs(J.jsRefreshCaptcha(SEL.captchaImg, SEL.captchaRefresh), 12000);
+    setCaptchaStatus("loading");
+    await evalJs(J.jsRefreshCaptcha(SEL.captchaImg, SEL.captchaRefresh, SEL.hiddenCaptcha), 12000);
     return getCaptcha();
   }, [evalJs, getCaptcha]);
 
@@ -486,16 +724,32 @@ export function ErpProvider({ children }: { children: ReactNode }) {
         if (!active) {
           updateStatus("disconnected");
           setConnectionStatus("failed");
+          syncSessionDiag("subscription_expired", undefined, "Subscription inactive");
           return { ok: false, error: "subscription_inactive" };
         }
 
+        const readiness = await waitForCaptchaReady(8000);
+        if (!readiness.ready) {
+          updateStatus("disconnected");
+          setConnectionStatus("failed");
+          syncSessionDiag("captcha_loading", "failed", readiness.reason ?? "captcha_not_ready");
+          return { ok: false, error: "captcha_loading" };
+        }
+
         const resolvedCaptcha = captcha.trim() || (await getHiddenCaptcha()) || "";
+        if (!resolvedCaptcha) {
+          updateStatus("disconnected");
+          setConnectionStatus("failed");
+          syncSessionDiag("captcha_loading", "manual_required", "CAPTCHA verification required");
+          return { ok: false, error: "captcha_missing" };
+        }
+
         await waitIdle(10000);
         const w = await startWatch(true);
         await setAndNext(SEL.userName, u, 8000);
         await setAndNext(SEL.password, p, 8000);
         await setAndNext(SEL.language, ENGLISH_LANG_VALUE, 6000);
-        if (resolvedCaptcha) await setAndNext(SEL.captchaInput, resolvedCaptcha, 6000);
+        await setAndNext(SEL.captchaInput, resolvedCaptcha, 6000);
         await waitIdle(6000);
 
         const click = await evalJs(J.jsClick(SEL.loginButton));
@@ -510,6 +764,13 @@ export function ErpProvider({ children }: { children: ReactNode }) {
         const end = Date.now() + 45000;
         while (Date.now() < end) {
           await sleep(750);
+          const multi = parseJson(await evalJs(J.jsConfirmMultipleLoginIfPrompted(), 5000));
+          if (multi?.confirmed) {
+            devLog("LOGIN", "Confirmed active-session prompt");
+            syncSessionDiag("multiple_login_confirm");
+            await sleep(800);
+            continue;
+          }
           const st = parseJson(await evalJs(J.jsLoginState(), 6000));
           if (!st) continue;
           const alerts = ((st.alerts as Alert[]) || [])
@@ -521,6 +782,8 @@ export function ErpProvider({ children }: { children: ReactNode }) {
             log("loginFailed", "error", err);
             updateStatus("disconnected");
             setConnectionStatus("failed");
+            const isBadCreds = /invalid\s+user|invalid\s+pass|incorrect\s+pass|wrong\s+pass/i.test(err);
+            syncSessionDiag(isBadCreds ? "invalid_credentials" : "login_form", undefined, err);
             return { ok: false, error: err };
           }
           if (st.ready && !st.form && (!st.idle || isIdle(st.idle))) {
@@ -530,26 +793,46 @@ export function ErpProvider({ children }: { children: ReactNode }) {
             flowActiveRef.current = true;
             setSessionExpired(false);
             setLoggedInUser(u.trim());
+            await scheduler.flushCookies();
+            syncSessionDiag("dashboard_available", "not_required", null);
             return { ok: true };
           }
         }
         log("loginFailed", "error", "timeout");
         updateStatus("disconnected");
         setConnectionStatus("failed");
+        syncSessionDiag("server_unavailable", undefined, "Login timeout");
         return { ok: false, error: "login_timeout" };
       }),
-    [evalJs, getHiddenCaptcha, log, setAndNext, startWatch, updateStatus, waitIdle, withBusy],
+    [
+      evalJs,
+      getHiddenCaptcha,
+      log,
+      setAndNext,
+      startWatch,
+      syncSessionDiag,
+      updateStatus,
+      waitForCaptchaReady,
+      waitIdle,
+      withBusy,
+    ],
   );
 
   const autoLoginWithCaptcha = useCallback(
     async (u: string, p: string): Promise<ErpEvalResult> => {
+      const readiness = await waitForCaptchaReady(8000);
+      if (!readiness.ready) {
+        syncSessionDiag("captcha_loading", "failed", readiness.reason ?? "captcha_not_ready");
+        return { ok: false, error: "captcha_loading" };
+      }
       const hidden = await getHiddenCaptcha();
       if (!hidden) {
+        syncSessionDiag("login_form", "manual_required", "CAPTCHA requires manual entry");
         return { ok: false, error: "captcha_missing" };
       }
       return login(u, p, hidden);
     },
-    [getHiddenCaptcha, login],
+    [getHiddenCaptcha, login, syncSessionDiag, waitForCaptchaReady],
   );
 
   const extractCurrentDayEndPage = useCallback(
@@ -1009,13 +1292,84 @@ export function ErpProvider({ children }: { children: ReactNode }) {
     setActivity([]);
     updateStatus("disconnected");
     setConnectionStatus("connecting");
+    syncSessionDiag("session_expired", "idle", null);
     try {
       (webRef.current as any)?.clearCookies?.();
       (webRef.current as any)?.clearCache?.(true);
+      await scheduler.flushCookies();
     } catch {}
     if (testModeRef.current) loadFixture("login");
     else navigate(LOGIN_URL);
-  }, [loadFixture, navigate, updateStatus]);
+  }, [loadFixture, navigate, syncSessionDiag, updateStatus]);
+
+  const testErpSessionNonDestructive = useCallback(async () => {
+    if (busyRef.current || executingRef.current) {
+      return {
+        ok: false,
+        sessionState: erpSessionState,
+        message: "An ERP operation is currently running.",
+      };
+    }
+    const inspected = await inspectSessionState();
+    const unameRes = inspected.loggedIn ? await evalJs(J.jsExtractLoggedInUsername(), 5000) : null;
+    const uname =
+      unameRes?.ok && typeof unameRes.result === "string" ? unameRes.result.trim() : "";
+    const ok =
+      inspected.state === "active_session" ||
+      inspected.state === "dashboard_available" ||
+      inspected.state === "login_form";
+    return {
+      ok,
+      sessionState: inspected.state,
+      message: inspected.loggedIn
+        ? `Session active (${inspected.state})${uname ? ` for ${uname}` : ""}.`
+        : `Session state: ${inspected.state}${inspected.error ? ` (${inspected.error})` : ""}.`,
+    };
+  }, [erpSessionState, evalJs, inspectSessionState]);
+
+  const testCaptchaLoadingNonDestructive = useCallback(async () => {
+    if (busyRef.current || executingRef.current) {
+      return {
+        ok: false,
+        captchaStatus,
+        message: "An ERP operation is currently running.",
+      };
+    }
+    const inspected = await inspectSessionState();
+    if (inspected.loggedIn && !inspected.hasForm) {
+      setCaptchaStatus("not_required");
+      void scheduler.updateSessionDiagnostics({
+        erpSessionStatus: inspected.state,
+        captchaStatus: "not_required",
+      });
+      return {
+        ok: true,
+        captchaStatus: "not_required" as CaptchaStatus,
+        message: "Session is already logged in; CAPTCHA is not required right now.",
+      };
+    }
+    if (!inspected.hasForm) {
+      return {
+        ok: false,
+        captchaStatus: "idle" as CaptchaStatus,
+        message: `Login form is not currently displayed (state: ${inspected.state}).`,
+      };
+    }
+    const readiness = await waitForCaptchaReady(7000);
+    const dataUrl = readiness.ready ? await getCaptcha() : null;
+    if (readiness.ready && dataUrl) {
+      return {
+        ok: true,
+        captchaStatus: "ready" as CaptchaStatus,
+        message: `CAPTCHA loaded (${readiness.naturalWidth}px wide${readiness.hiddenSynced ? ", synced" : ", manual entry ready"}).`,
+      };
+    }
+    return {
+      ok: false,
+      captchaStatus: "failed" as CaptchaStatus,
+      message: `CAPTCHA failed readiness check (${readiness.reason || "timeout"}).`,
+    };
+  }, [captchaStatus, getCaptcha, inspectSessionState, waitForCaptchaReady]);
 
   const runScheduledJobInWebView = useCallback(
     async (
@@ -1046,17 +1400,32 @@ export function ErpProvider({ children }: { children: ReactNode }) {
       schedJobRef.current = true;
 
       try {
-        if (mode === "auto_dayend" && !(await scheduler.getConfig()).autoEnabled) return finishRun("blocked", null, "Automatic Day End is disabled in Settings");
+        if (mode === "auto_dayend" && !(await scheduler.getConfig()).autoEnabled) {
+          return finishRun("blocked", null, "Automatic Day End is disabled in Settings");
+        }
         const active = await IsUserActive(username);
         if (!active) {
+          syncSessionDiag("subscription_expired");
           return finishRun("subscription_inactive", null, "subscription_inactive");
         }
 
-        const maybeAuthenticatedUrl =
-          pageUrlRef.current.includes("/WorkFlow") || pageUrlRef.current.includes("/FAS/");
-        let navRes: { ok: boolean; data?: DayEndData; error?: string } | null = null;
+        const initialSession = await inspectSessionState();
+        if (initialSession.state === "network_unavailable") {
+          return finishRun("failed", null, initialSession.error || "Network unavailable");
+        }
+        if (initialSession.state === "server_unavailable") {
+          return finishRun("failed", null, initialSession.error || "ERP server unavailable");
+        }
 
-        if (maybeAuthenticatedUrl && !sessionExpired) {
+        const canReuseSession =
+          initialSession.state === "active_session" ||
+          initialSession.state === "dashboard_available" ||
+          ((pageUrlRef.current.includes("/WorkFlow") || pageUrlRef.current.includes("/FAS/")) &&
+            !sessionExpired &&
+            !initialSession.hasForm);
+
+        let navRes: { ok: boolean; data?: DayEndData; error?: string } | null = null;
+        if (canReuseSession) {
           navRes = await navigateAndLoadDayEnd();
         }
 
@@ -1068,10 +1437,8 @@ export function ErpProvider({ children }: { children: ReactNode }) {
             navRes.error === "working_date_missing";
 
           if (needLogin) {
-            const onLoginPageAlready =
-              !pageUrlRef.current.includes("/WorkFlow") &&
-              !pageUrlRef.current.includes("/FAS/") &&
-              pageReady;
+            const inspectedBeforeLogin = await inspectSessionState();
+            const onLoginPageAlready = inspectedBeforeLogin.hasForm && pageReady;
 
             if (!onLoginPageAlready) {
               const prevSeq = loadSeqRef.current;
@@ -1088,16 +1455,24 @@ export function ErpProvider({ children }: { children: ReactNode }) {
 
             const prep = await prepareLogin(username, password);
             if (!prep.ok) {
-              return finishRun("failed", null, "page_error");
+              return finishRun("failed", null, prep.sessionState || "page_error");
             }
 
             if (prep.hasLoginForm) {
+              const readiness = await waitForCaptchaReady(8000);
+              if (!readiness.ready) {
+                return finishRun("captcha_required", null, "CAPTCHA failed to load cleanly");
+              }
               const captcha = prep.hiddenCaptcha || (await getHiddenCaptcha());
               if (!captcha) {
-                return finishRun("failed", null, "captcha_missing");
+                syncSessionDiag("login_form", "manual_required", "CAPTCHA verification required");
+                return finishRun("captcha_required", null, "CAPTCHA verification required");
               }
               const loginRes = await login(username, password, captcha);
               if (!loginRes.ok) {
+                if (loginRes.error === "captcha_missing" || loginRes.error === "captcha_loading") {
+                  return finishRun("captcha_required", null, "CAPTCHA verification required");
+                }
                 return finishRun("failed", null, loginRes.error || "login_failed");
               }
             }
@@ -1181,6 +1556,7 @@ export function ErpProvider({ children }: { children: ReactNode }) {
       evalJs,
       executeDayEnd,
       getHiddenCaptcha,
+      inspectSessionState,
       loadFixture,
       login,
       navigate,
@@ -1188,7 +1564,9 @@ export function ErpProvider({ children }: { children: ReactNode }) {
       pageReady,
       prepareLogin,
       sessionExpired,
+      syncSessionDiag,
       updateStatus,
+      waitForCaptchaReady,
       waitForNextLoad,
     ],
   );
@@ -1205,6 +1583,8 @@ export function ErpProvider({ children }: { children: ReactNode }) {
       sessionExpired,
       dayEndStatus,
       connectionStatus,
+      erpSessionState,
+      captchaStatus,
       dayEndData,
       lastError,
       lastExecutionResult,
@@ -1216,12 +1596,15 @@ export function ErpProvider({ children }: { children: ReactNode }) {
       reload,
       clearSession,
       goLogin,
+      inspectSessionState,
       prepareLogin,
       login,
       autoLoginWithCaptcha,
       refreshCaptcha,
       getCaptcha,
       getHiddenCaptcha,
+      testErpSessionNonDestructive,
+      testCaptchaLoadingNonDestructive,
       navigateAndLoadDayEnd,
       refreshDayEndData,
       executeDayEnd,
@@ -1240,6 +1623,8 @@ export function ErpProvider({ children }: { children: ReactNode }) {
       sessionExpired,
       dayEndStatus,
       connectionStatus,
+      erpSessionState,
+      captchaStatus,
       dayEndData,
       lastError,
       lastExecutionResult,
@@ -1251,12 +1636,15 @@ export function ErpProvider({ children }: { children: ReactNode }) {
       reload,
       clearSession,
       goLogin,
+      inspectSessionState,
       prepareLogin,
       login,
       autoLoginWithCaptcha,
       refreshCaptcha,
       getCaptcha,
       getHiddenCaptcha,
+      testErpSessionNonDestructive,
+      testCaptchaLoadingNonDestructive,
       navigateAndLoadDayEnd,
       refreshDayEndData,
       executeDayEnd,
@@ -1317,6 +1705,7 @@ export function ErpProvider({ children }: { children: ReactNode }) {
           onNavigationStateChange={handleNav}
           onShouldStartLoadWithRequest={handleShouldLoad as any}
           onError={handleError}
+          onHttpError={handleHttpError}
           onRenderProcessGone={handleRenderGone}
           javaScriptEnabled
           domStorageEnabled

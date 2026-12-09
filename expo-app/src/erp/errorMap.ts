@@ -27,6 +27,9 @@ export function mapErpError(msg: string | undefined | null, t: Dict): string {
   if (m === "subscription_inactive") return t.errors.subscriptionInactive;
   if (m === "user_verify_failed") return t.errors.userVerifyFailed;
   if (m === "captcha_missing") return t.errors.captchaMissing;
+  if (m === "captcha_loading") return t.errors.captchaLoading;
+  if (m === "server_unavailable") return t.errors.serverUnavailable;
+  if (m === "network_unavailable") return t.errors.network;
   if (m === "timeout" || m === "login_timeout" || m === "execution_timeout") return t.errors.timeout;
   if (/^[a-z_]+_missing$/.test(m)) return t.errors.layoutChanged;
   if (m === "login_button_missing") return t.errors.pageError;

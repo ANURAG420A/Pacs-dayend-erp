@@ -19,6 +19,7 @@
       "package": "com.pacsautomation.dayend",
       "permissions": [
         "INTERNET",
+        "ACCESS_NETWORK_STATE",
         "SCHEDULE_EXACT_ALARM",
         "FOREGROUND_SERVICE",
         "FOREGROUND_SERVICE_DATA_SYNC",
@@ -27,7 +28,8 @@
         "POST_NOTIFICATIONS",
         "RECEIVE_BOOT_COMPLETED",
         "USE_FULL_SCREEN_INTENT",
-        "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+        "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+        "SYSTEM_ALERT_WINDOW"
       ]
     },
     "web": {

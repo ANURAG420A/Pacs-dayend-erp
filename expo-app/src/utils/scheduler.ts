@@ -5,8 +5,13 @@ import {
   DEFAULT_SCHEDULER_CONFIG,
   computeNextAlarmTimestamp,
   formatTime12h,
+  getOemBatteryGuidance,
   isDayEndDoneForToday,
+  type BackgroundDiagnosticsSnapshot,
   type LastScheduledRun,
+  type NativeServiceRunMode,
+  type OemGuidance,
+  type PendingBackgroundOperation,
   type SchedulerConfig,
   type SchedulerJobMode,
   type UrgentAlertPayload,
@@ -16,8 +21,13 @@ export {
   DEFAULT_SCHEDULER_CONFIG,
   computeNextAlarmTimestamp,
   formatTime12h,
+  getOemBatteryGuidance,
   isDayEndDoneForToday,
+  type BackgroundDiagnosticsSnapshot,
   type LastScheduledRun,
+  type NativeServiceRunMode,
+  type OemGuidance,
+  type PendingBackgroundOperation,
   type SchedulerConfig,
   type SchedulerJobMode,
   type UrgentAlertPayload,
@@ -26,12 +36,18 @@ export {
 export interface SchedulerPermissionStatus {
   nativeModuleAvailable: boolean;
   notificationsGranted: boolean;
+  lockScreenNotificationsAvailable: boolean;
   exactAlarmGranted: boolean;
   batteryOptimizationIgnored: boolean;
+  backgroundRestricted: boolean;
+  overlayGranted: boolean;
+  manufacturer: string;
+  androidSdk: number;
 }
 
 const CONFIG_STORAGE_KEY = "pacs_scheduler_config";
 const LAST_RUN_STORAGE_KEY = "pacs_scheduler_last_run";
+const DIAG_STORAGE_KEY = "pacs_scheduler_diagnostics";
 
 type ExecutionRecord = { date: string; kind: "normal" | "hangfire"; submitted: boolean };
 interface NativeSchedulerBridge {
@@ -43,15 +59,29 @@ interface NativeSchedulerBridge {
   saveSchedule(configJson: string): Promise<boolean>;
   saveCredentials(username: string, password: string): Promise<boolean>;
   clearCredentials(): Promise<boolean>;
+  flushCookies?(): Promise<boolean>;
   getPermissionStatus(): Promise<{
     notificationsGranted: boolean;
+    lockScreenNotificationsAvailable?: boolean;
     exactAlarmGranted: boolean;
     batteryOptimizationIgnored: boolean;
+    backgroundRestricted?: boolean;
+    overlayGranted?: boolean;
+    manufacturer?: string;
+    androidSdk?: number;
   }>;
   openExactAlarmSettings(): Promise<boolean>;
   requestIgnoreBatteryOptimization(): Promise<boolean>;
+  openOverlaySettings?(): Promise<boolean>;
+  openAutostartOrBatterySettings?(): Promise<boolean>;
   openAppSettings(): Promise<boolean>;
   getLastRunState(): Promise<string | null>;
+  getBackgroundDiagnostics?(): Promise<string | null>;
+  updateSessionDiagnostics?(jsonStr: string): Promise<boolean>;
+  sendTestNotification?(): Promise<boolean>;
+  consumeInitialNotificationRoute?(): Promise<string | null>;
+  getPendingBackgroundOperation?(): Promise<string | null>;
+  clearPendingBackgroundOperation?(): Promise<boolean>;
   consumePendingAlert(): Promise<string | null>;
   triggerTestRun(mode: string): Promise<boolean>;
 }
@@ -160,14 +190,29 @@ export const scheduler = {
     }
   },
 
+  async flushCookies(): Promise<boolean> {
+    const bridge = getNativeBridge();
+    if (!bridge?.flushCookies) return false;
+    try {
+      return await bridge.flushCookies();
+    } catch {
+      return false;
+    }
+  },
+
   async getPermissionStatus(): Promise<SchedulerPermissionStatus> {
     const bridge = getNativeBridge();
     if (!bridge) {
       return {
         nativeModuleAvailable: false,
         notificationsGranted: Platform.OS === "web",
+        lockScreenNotificationsAvailable: Platform.OS === "web",
         exactAlarmGranted: false,
         batteryOptimizationIgnored: false,
+        backgroundRestricted: false,
+        overlayGranted: false,
+        manufacturer: Platform.OS,
+        androidSdk: 0,
       };
     }
     try {
@@ -175,15 +220,28 @@ export const scheduler = {
       return {
         nativeModuleAvailable: true,
         notificationsGranted: Boolean(nativeStatus.notificationsGranted),
+        lockScreenNotificationsAvailable:
+          nativeStatus.lockScreenNotificationsAvailable !== undefined
+            ? Boolean(nativeStatus.lockScreenNotificationsAvailable)
+            : Boolean(nativeStatus.notificationsGranted),
         exactAlarmGranted: Boolean(nativeStatus.exactAlarmGranted),
         batteryOptimizationIgnored: Boolean(nativeStatus.batteryOptimizationIgnored),
+        backgroundRestricted: Boolean(nativeStatus.backgroundRestricted),
+        overlayGranted: Boolean(nativeStatus.overlayGranted),
+        manufacturer: String(nativeStatus.manufacturer || "Android"),
+        androidSdk: Number(nativeStatus.androidSdk || 0),
       };
     } catch {
       return {
         nativeModuleAvailable: false,
         notificationsGranted: false,
+        lockScreenNotificationsAvailable: false,
         exactAlarmGranted: false,
         batteryOptimizationIgnored: false,
+        backgroundRestricted: false,
+        overlayGranted: false,
+        manufacturer: "Android",
+        androidSdk: 0,
       };
     }
   },
@@ -223,6 +281,29 @@ export const scheduler = {
     }
   },
 
+  async openOverlaySettings(): Promise<boolean> {
+    const bridge = getNativeBridge();
+    if (!bridge?.openOverlaySettings) return false;
+    try {
+      return await bridge.openOverlaySettings();
+    } catch {
+      return false;
+    }
+  },
+
+  async openAutostartOrBatterySettings(): Promise<boolean> {
+    const bridge = getNativeBridge();
+    if (!bridge) return false;
+    try {
+      if (bridge.openAutostartOrBatterySettings) {
+        return await bridge.openAutostartOrBatterySettings();
+      }
+      return await bridge.openAppSettings();
+    } catch {
+      return false;
+    }
+  },
+
   async openAppSettings(): Promise<boolean> {
     const bridge = getNativeBridge();
     if (!bridge) return false;
@@ -254,6 +335,109 @@ export const scheduler = {
     await storage.setItem(LAST_RUN_STORAGE_KEY, run);
   },
 
+  async getBackgroundDiagnostics(): Promise<BackgroundDiagnosticsSnapshot> {
+    const fallback: BackgroundDiagnosticsSnapshot = {
+      erpSessionStatus: "unknown",
+      captchaStatus: "idle",
+      serviceStatus: "idle",
+      lastError: null,
+      lastUpdatedAt: null,
+      lastDailyCheck: null,
+      lastAutoDayEnd: null,
+      pendingOperation: null,
+      lastDiagnosticResult: null,
+    };
+    const bridge = getNativeBridge();
+    if (bridge?.getBackgroundDiagnostics) {
+      try {
+        const raw = await bridge.getBackgroundDiagnostics();
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<BackgroundDiagnosticsSnapshot>;
+          const merged = { ...fallback, ...parsed };
+          await storage.setItem(DIAG_STORAGE_KEY, merged);
+          return merged;
+        }
+      } catch {
+        // fallback to storage
+      }
+    }
+    const stored = await storage.getItem<Partial<BackgroundDiagnosticsSnapshot> | null>(
+      DIAG_STORAGE_KEY,
+      null,
+    );
+    return { ...fallback, ...(stored ?? {}) };
+  },
+
+  async updateSessionDiagnostics(patch: {
+    erpSessionStatus?: string;
+    captchaStatus?: string;
+    serviceStatus?: string;
+    lastError?: string | null;
+    lastDiagnosticResult?: {
+      kind: string;
+      ok: boolean;
+      message: string;
+      timestamp: number;
+    } | null;
+  }): Promise<void> {
+    const cur = await scheduler.getBackgroundDiagnostics();
+    const next: BackgroundDiagnosticsSnapshot = {
+      ...cur,
+      ...patch,
+      lastUpdatedAt: Date.now(),
+    };
+    await storage.setItem(DIAG_STORAGE_KEY, next);
+    const bridge = getNativeBridge();
+    if (bridge?.updateSessionDiagnostics) {
+      try {
+        await bridge.updateSessionDiagnostics(JSON.stringify(patch));
+      } catch {
+        // ignore
+      }
+    }
+  },
+
+  async sendTestNotification(): Promise<boolean> {
+    const bridge = getNativeBridge();
+    if (!bridge?.sendTestNotification) return false;
+    try {
+      return await bridge.sendTestNotification();
+    } catch {
+      return false;
+    }
+  },
+
+  async consumeInitialNotificationRoute(): Promise<string | null> {
+    const bridge = getNativeBridge();
+    if (!bridge?.consumeInitialNotificationRoute) return null;
+    try {
+      return await bridge.consumeInitialNotificationRoute();
+    } catch {
+      return null;
+    }
+  },
+
+  async getPendingBackgroundOperation(): Promise<PendingBackgroundOperation | null> {
+    const bridge = getNativeBridge();
+    if (!bridge?.getPendingBackgroundOperation) return null;
+    try {
+      const raw = await bridge.getPendingBackgroundOperation();
+      return raw ? (JSON.parse(raw) as PendingBackgroundOperation) : null;
+    } catch {
+      return null;
+    }
+  },
+
+  async clearPendingBackgroundOperation(): Promise<void> {
+    const bridge = getNativeBridge();
+    if (!bridge?.clearPendingBackgroundOperation) return;
+    try {
+      await bridge.clearPendingBackgroundOperation();
+    } catch {
+      // ignore
+    }
+  },
+
   async consumePendingAlert(): Promise<UrgentAlertPayload | null> {
     const bridge = getNativeBridge();
     if (!bridge) return null;
@@ -266,7 +450,7 @@ export const scheduler = {
     }
   },
 
-  async triggerNativeBackgroundRun(mode: SchedulerJobMode): Promise<boolean> {
+  async triggerNativeBackgroundRun(mode: NativeServiceRunMode): Promise<boolean> {
     const bridge = getNativeBridge();
     if (!bridge) return false;
     try {

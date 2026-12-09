@@ -29,6 +29,31 @@ export type ConnectionStatus =
   | "session_expired"
   | "failed";
 
+export type ErpSessionState =
+  | "active_session"
+  | "homepage_loading"
+  | "login_form"
+  | "captcha_loading"
+  | "dashboard_available"
+  | "session_expired"
+  | "invalid_credentials"
+  | "network_unavailable"
+  | "server_unavailable"
+  | "multiple_login_confirm"
+  | "subscription_expired";
+
+export type CaptchaStatus = "idle" | "loading" | "ready" | "failed" | "manual_required" | "not_required";
+
+export interface CaptchaReadiness {
+  ready: boolean;
+  complete: boolean;
+  naturalWidth: number;
+  srcValid: boolean;
+  domReady: boolean;
+  hiddenSynced: boolean;
+  reason?: string;
+}
+
 export interface RawExtractedDayEnd {
   loginForm?: boolean;
   pageLoaded?: boolean;

@@ -16,10 +16,17 @@ import { evaluateSweetAlertForDayEnd, verifyWorkingDateAdvancement } from "../sr
 import { jsClickExecuteDayEndButton, jsInspectDayEndDialogs } from "../src/erp/dayEndScripts";
 import { SEL } from "../src/erp/constants";
 import { LOGIN_FIXTURE_HTML } from "../src/erp/fixtures";
-import { jsLoginState, jsReadHiddenCaptcha } from "../src/erp/injectedJs";
+import {
+  jsCheckCaptchaReady,
+  jsConfirmMultipleLoginIfPrompted,
+  jsInspectErpSession,
+  jsLoginState,
+  jsReadHiddenCaptcha,
+} from "../src/erp/injectedJs";
 import {
   computeNextAlarmTimestamp,
   formatTime12h,
+  getOemBatteryGuidance,
   isDayEndDoneForToday,
 } from "../src/utils/schedulerHelpers";
 import type { RawExtractedDayEnd } from "../src/erp/types";
@@ -399,3 +406,227 @@ describe("Mocked ERP Day End execution evidence", () => {
     assert.ok(manual.includes("if (!submitted) {"));
   });
 });
+
+describe("ERP 11-state session inspection and CAPTCHA readiness", () => {
+  function runInspect(opts: {
+    online?: boolean;
+    readyState?: string;
+    title?: string;
+    bodyText?: string;
+    pathname?: string;
+    search?: string;
+    signOut?: boolean;
+    loginForm?: boolean;
+    fasVisible?: boolean;
+    captchaComplete?: boolean;
+    captchaWidth?: number;
+    captchaSrc?: string;
+    hiddenCaptcha?: string;
+    errorText?: string;
+    swalText?: string;
+    swalConfirmText?: string;
+  }) {
+    const mkEl = (visible = true, extra: Record<string, any> = {}) => ({
+      style: {},
+      classList: { contains: () => false },
+      getBoundingClientRect: () => (visible ? { width: 100, height: 30 } : { width: 0, height: 0 }),
+      querySelector: () => null,
+      ...extra,
+    });
+    let confirmed = false;
+    const swConfirm = opts.swalText
+      ? mkEl(true, {
+          textContent: opts.swalConfirmText || "Yes",
+          click: () => {
+            confirmed = true;
+          },
+        })
+      : null;
+    const swPopup = opts.swalText
+      ? mkEl(true, {
+          textContent: opts.swalText,
+          querySelector: (s: string) => (s.includes("confirm") ? swConfirm : null),
+        })
+      : null;
+    const selectors: Record<string, any> = {
+      'a[href="/Account/signout"]': opts.signOut ? mkEl(true) : null,
+      "#UserName": opts.loginForm ? mkEl(true) : null,
+      'button[value="Login"]': opts.loginForm ? mkEl(true) : null,
+      "#imgCaptcha":
+        opts.captchaSrc !== undefined || opts.loginForm
+          ? mkEl(true, {
+              src: opts.captchaSrc ?? "https://mp.uniteerp.in/Account/ShowCaptchaImage",
+              currentSrc: opts.captchaSrc ?? "https://mp.uniteerp.in/Account/ShowCaptchaImage",
+              complete: opts.captchaComplete ?? true,
+              naturalWidth: opts.captchaWidth ?? 120,
+            })
+          : null,
+      "#Captcha": opts.hiddenCaptcha !== undefined ? mkEl(false, { value: opts.hiddenCaptcha }) : null,
+      ".error-msg": opts.errorText ? mkEl(true, { textContent: opts.errorText }) : null,
+      ".sweet-alert.visible, .swal2-popup": swPopup,
+      'li[id="2"]': opts.fasVisible ? mkEl(true) : null,
+    };
+    const env: any = {
+      navigator: { onLine: opts.online ?? true },
+      window: {
+        location: {
+          href: `https://mp.uniteerp.in${opts.pathname ?? "/"}${opts.search ?? ""}`,
+          pathname: opts.pathname ?? "/",
+          search: opts.search ?? "",
+        },
+        getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+        __erpNet: 0,
+        __erpAlerts: [],
+      },
+      document: {
+        readyState: opts.readyState ?? "complete",
+        title: opts.title ?? "MP Unite ERP",
+        body: { innerText: opts.bodyText ?? "" },
+        getElementById: () => null,
+        querySelector: (sel: string) => selectors[sel] ?? null,
+        querySelectorAll: (sel: string) => (selectors[sel] ? [selectors[sel]] : []),
+      },
+    };
+    env.window.window = env.window;
+    const raw = vm.runInNewContext(jsInspectErpSession("#imgCaptcha", "#Captcha"), env);
+    const parsed = JSON.parse(raw);
+    const multiRaw = vm.runInNewContext(jsConfirmMultipleLoginIfPrompted(), env);
+    return { parsed, multi: JSON.parse(multiRaw), confirmed };
+  }
+
+  it("classifies network_unavailable, server_unavailable, multiple_login_confirm, and invalid_credentials", () => {
+    assert.equal(runInspect({ online: false }).parsed.state, "network_unavailable");
+    assert.equal(
+      runInspect({ title: "Service Unavailable", bodyText: "503 Service Unavailable" }).parsed.state,
+      "server_unavailable",
+    );
+    const multi = runInspect({
+      swalText: "User is already logged in on another browser. Terminate existing session?",
+      swalConfirmText: "Yes",
+    });
+    assert.equal(multi.parsed.state, "multiple_login_confirm");
+    assert.equal(multi.multi.confirmed, true);
+    assert.equal(multi.confirmed, true);
+    assert.equal(
+      runInspect({ loginForm: true, errorText: "Invalid password or username" }).parsed.state,
+      "invalid_credentials",
+    );
+  });
+
+  it("classifies dashboard_available, active_session, captcha_loading, login_form, session_expired, homepage_loading", () => {
+    assert.equal(runInspect({ signOut: true, fasVisible: true }).parsed.state, "dashboard_available");
+    assert.equal(runInspect({ signOut: true, fasVisible: false }).parsed.state, "active_session");
+    assert.equal(
+      runInspect({ loginForm: true, captchaComplete: false, captchaWidth: 0, captchaSrc: "about:blank" }).parsed.state,
+      "captcha_loading",
+    );
+    assert.equal(
+      runInspect({ loginForm: true, captchaComplete: true, captchaWidth: 140, hiddenCaptcha: "AB12CD" }).parsed.state,
+      "login_form",
+    );
+    assert.equal(
+      runInspect({ pathname: "/Account/Login", search: "?ReturnUrl=%2FWorkFlow%2FIndex" }).parsed.state,
+      "session_expired",
+    );
+    assert.equal(runInspect({ pathname: "/", signOut: false, loginForm: false }).parsed.state, "homepage_loading");
+  });
+
+  it("checks DOM complete, image.complete, image.naturalWidth > 0, valid src, and hidden #Captcha sync", () => {
+    const mkEnv = (opts: { readyState: string; complete: boolean; width: number; src: string; hidden: string }) => ({
+      window: { getComputedStyle: () => ({ display: "block", visibility: "visible" }) },
+      document: {
+        readyState: opts.readyState,
+        querySelector: (sel: string) =>
+          sel === "#imgCaptcha"
+            ? { complete: opts.complete, naturalWidth: opts.width, currentSrc: opts.src, src: opts.src }
+            : sel === "#Captcha"
+              ? { value: opts.hidden }
+              : null,
+        querySelectorAll: () => [],
+      },
+    });
+    const loading = JSON.parse(
+      vm.runInNewContext(
+        jsCheckCaptchaReady("#imgCaptcha", "#Captcha"),
+        mkEnv({ readyState: "complete", complete: true, width: 0, src: "https://mp.uniteerp.in/c.png", hidden: "" }),
+      ),
+    );
+    assert.equal(loading.ready, false);
+    assert.equal(loading.reason, "captcha_loading");
+
+    const ready = JSON.parse(
+      vm.runInNewContext(
+        jsCheckCaptchaReady("#imgCaptcha", "#Captcha"),
+        mkEnv({ readyState: "complete", complete: true, width: 140, src: "https://mp.uniteerp.in/c.png", hidden: "X7Y8" }),
+      ),
+    );
+    assert.equal(ready.ready, true);
+    assert.equal(ready.hiddenSynced, true);
+    assert.equal(ready.naturalWidth, 140);
+  });
+});
+
+describe("OEM battery guidance and Android native reliability upgrade invariants", () => {
+  it("provides tailored English and Hindi guidance for major OEM vendors", () => {
+    for (const vendor of ["Infinix", "motorola", "Xiaomi", "Samsung", "vivo", "OPPO", "realme", "Pixel"]) {
+      const g = getOemBatteryGuidance(vendor);
+      assert.ok(g.vendor.length > 0);
+      assert.ok(g.stepsEn.length > 20);
+      assert.ok(g.stepsHi.length > 20);
+    }
+  });
+
+  it("verifies native channels, User-Agent parity, overlay/WorkManager/guards, and Settings diagnostics", () => {
+    const base = path.resolve(__dirname, "../..");
+    const native = fs.readFileSync(path.join(base, "plugins/withDayEndScheduler.js"), "utf8");
+    const settings = fs.readFileSync(path.join(base, "app/settings.tsx"), "utf8");
+    const appJson = fs.readFileSync(path.join(base, "app.json"), "utf8");
+
+    // 5 channels without setBypassDnd(true)
+    for (const ch of [
+      "pacs_dayend_progress",
+      "pacs_dayend_reminders",
+      "pacs_dayend_success",
+      "pacs_dayend_failed",
+      "pacs_dayend_attention",
+    ]) {
+      assert.ok(native.includes(ch), `Missing notification channel ${ch}`);
+    }
+    assert.equal(/setBypassDnd\s*\(\s*true\s*\)/.test(native), false);
+
+    // WebView User-Agent parity and no cookie wipe on startup
+    assert.equal(native.includes("PacsDayEndScheduler/1.0"), false);
+    assert.ok(native.includes("CookieManager.getInstance()"));
+    assert.ok(native.includes("CookieManager.getInstance().flush()"));
+
+    // Overlay, WorkManager fallback, reboot/time receivers, delayed cross-day & duplicate date guards
+    assert.ok(native.includes("Settings.canDrawOverlays"));
+    assert.ok(native.includes("ACTION_MANAGE_OVERLAY_PERMISSION"));
+    assert.ok(native.includes("TYPE_APPLICATION_OVERLAY"));
+    assert.ok(native.includes("DayEndRescheduleWorker"));
+    assert.ok(native.includes("android.intent.action.TIME_SET"));
+    assert.ok(native.includes("android.intent.action.TIMEZONE_CHANGED"));
+    assert.ok(native.includes("delayedCrossDay"));
+    assert.ok(native.includes("isWorkingDateAlreadyCompleted"));
+    assert.ok(native.includes("recordCompletedWorkingDate"));
+    assert.ok(native.includes("SimpleDateFormat(\"HH:mm:ss\""));
+    assert.ok(native.includes("updateSessionDiagnostics(patchJson: String, promise: Promise)"));
+    assert.ok(native.includes('put("timestamp", System.currentTimeMillis())'));
+
+    // App permissions in app.json
+    assert.ok(appJson.includes("SYSTEM_ALERT_WINDOW"));
+    assert.ok(appJson.includes("ACCESS_NETWORK_STATE"));
+
+    // All 5 diagnostic buttons present in Settings
+    for (const tid of [
+      "diag-test-notification-btn",
+      "diag-test-service-btn",
+      "diag-test-session-btn",
+      "diag-test-captcha-btn",
+      "diag-test-readiness-btn",
+    ]) {
+      assert.ok(settings.includes(tid), `Missing Settings diagnostic button ${tid}`);
+    }
+  });
+});
+
