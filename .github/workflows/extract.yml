@@ -1,4 +1,4 @@
-name: Extract Project ZIP
+name: Extract PACS Project
 
 on:
   workflow_dispatch:
@@ -18,10 +18,10 @@ jobs:
           unzip -o PACS-Day-End-Cloud-Build.zip
           rm PACS-Day-End-Cloud-Build.zip
 
-      - name: Commit extracted files
+      - name: Commit files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "Extract project source"
+          git commit -m "Extract PACS project"
           git push
