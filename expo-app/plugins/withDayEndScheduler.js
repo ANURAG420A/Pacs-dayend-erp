@@ -3192,6 +3192,15 @@ const withDayEndScheduler = (config) => {
       fs.writeFileSync(path.join(javaRoot, "DayEndForegroundService.kt"), kotlinForegroundService(pkg));
       fs.writeFileSync(path.join(javaRoot, "DayEndSchedulerModule.kt"), kotlinModule(pkg));
       fs.writeFileSync(path.join(javaRoot, "DayEndSchedulerPackage.kt"), kotlinPackage(pkg));
+
+      const proguardPath = path.join(cfg.modRequest.platformProjectRoot, "app", "proguard-rules.pro");
+      if (fs.existsSync(proguardPath)) {
+        const pg = fs.readFileSync(proguardPath, "utf8");
+        const keepRule = `-keep class ${pkg}.** { *; }\n-keepclassmembers class ${pkg}.** { *; }`;
+        if (!pg.includes(`-keep class ${pkg}.**`)) {
+          fs.writeFileSync(proguardPath, `${pg.trimEnd()}\n${keepRule}\n`);
+        }
+      }
       return cfg;
     },
   ]);

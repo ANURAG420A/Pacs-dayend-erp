@@ -5,6 +5,10 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -30,17 +34,32 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify TypeScript, tests, and native WebView JS
+        run: |
+          npm run typecheck
+          npm test
+          node ./scripts/check-generated-native.cjs
+
       - name: Configure Android SDK
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+          ANDROID_SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$ANDROID_SDK" ] || [ ! -d "$ANDROID_SDK" ]; then
+            echo "Error: Android SDK not found (ANDROID_HOME='$ANDROID_HOME', ANDROID_SDK_ROOT='$ANDROID_SDK_ROOT')" >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$ANDROID_SDK"
+          echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "sdk.dir=$ANDROID_SDK" > android/local.properties
 
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | head -n 1)
-
+          SDKMANAGER=$(find "$ANDROID_SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n 1 || true)
           if [ -n "$SDKMANAGER" ]; then
             echo "Found SDK Manager: $SDKMANAGER"
             echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-            yes | "$SDKMANAGER" --licenses || true
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
           else
             echo "Using preinstalled Android SDK"
           fi
@@ -48,14 +67,11 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Install dependencies
-        run: npm ci
-
       - name: Build APK
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --stacktrace
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
